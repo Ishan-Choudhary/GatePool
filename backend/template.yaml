@@ -370,7 +370,12 @@ Resources:
             - Effect: Allow
               Action:
                 - dynamodb:GetItem
+                - dynamodb:UpdateItem
               Resource: !GetAtt ActivePoolsTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsersTable.Arn
       Events:
         GetPool:
           Type: HttpApi
@@ -403,6 +408,89 @@ Resources:
             ApiId: !Ref GatePoolApi
             Path: /pool/{id}/chat
             Method: POST
+
+  UploadUrlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: handlers/
+      Handler: upload_url.handler
+      Description: Generate S3 presigned PUT URLs for College ID cards and ride screenshots.
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: !Sub "${UploadsBucket.Arn}/*"
+      Events:
+        UploadUrl:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GatePoolApi
+            Path: /upload-url
+            Method: POST
+
+  ClaimCaptainFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: handlers/
+      Handler: claim_captain.handler
+      Timeout: 25
+      Description: Textract OCR on Rapido/Ola/Uber screenshot to lock fare and vehicle plate.
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt ActivePoolsTable.Arn
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "${UploadsBucket.Arn}/*"
+            - Effect: Allow
+              Action:
+                - textract:DetectDocumentText
+              Resource: "*"
+      Events:
+        ClaimCaptain:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GatePoolApi
+            Path: /claim-captain
+            Method: POST
+
+  DriverCancelledFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: handlers/
+      Handler: driver_cancelled.handler
+      Description: Reset CAPTAIN_CLAIMED pool back to MATCHED and enforce 4-minute Captain timeout.
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsersTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt ActivePoolsTable.Arn
+                - !Sub "${ActivePoolsTable.Arn}/index/*"
+      Events:
+        DriverCancelled:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GatePoolApi
+            Path: /driver-cancelled
+            Method: POST
+        CaptainTimeoutSweep:
+          Type: Schedule
+          Properties:
+            Schedule: rate(1 minute)
+            Description: Check CAPTAIN_CLAIMED pools past 4-minute meetup timeout.
 
 Outputs:
   ApiUrl:
