@@ -492,6 +492,78 @@ Resources:
             Schedule: rate(1 minute)
             Description: Check CAPTAIN_CLAIMED pools past 4-minute meetup timeout.
 
+  VerifyMeetupFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: handlers/
+      Handler: verify_meetup.handler
+      Description: Validate 4-digit meetup code at gate and transition to MEETUP_VERIFIED.
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt ActivePoolsTable.Arn
+      Events:
+        VerifyMeetup:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GatePoolApi
+            Path: /verify-meetup
+            Method: POST
+
+  SettleFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: handlers/
+      Handler: settle.handler
+      Description: Record UPI/Cash rider payment strictly after MEETUP_VERIFIED.
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsersTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt ActivePoolsTable.Arn
+      Events:
+        Settle:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GatePoolApi
+            Path: /settle
+            Method: POST
+
+  StrikeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: handlers/
+      Handler: strike.handler
+      Description: Issue no-show strikes (2 = ban) and fare-fraud instant bans (max 1 per pool).
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsersTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt ActivePoolsTable.Arn
+      Events:
+        Strike:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GatePoolApi
+            Path: /strike
+            Method: POST
+
 Outputs:
   ApiUrl:
     Description: HTTP API Gateway endpoint URL
