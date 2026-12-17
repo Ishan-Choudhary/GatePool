@@ -1,0 +1,302 @@
+"""Lambda handler for POST /verify-id (S3 presigned upload + Textract College ID OCR fallback)."""
+
+import base64
+import json
+import os
+import re
+import time
+import uuid
+from decimal import Decimal
+from typing import Any
+
+import boto3
+from botocore.exceptions import ClientError
+
+USERS_TABLE = os.environ["USERS_TABLE"]
+UPLOADS_BUCKET = os.environ["UPLOADS_BUCKET"]
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+
+ALLOWED_CONTENT_TYPES = {
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/png": "png",
+}
+
+STRONG_KEYWORDS = (
+    "nmims",
+    "svkm",
+    "mpstme",
+    "university",
+    "college",
+    "institute",
+    "student",
+)
+
+SUPPORTING_KEYWORDS = (
+    "technology",
+    "engineering",
+    "identity",
+    "id card",
+    "campus",
+    "roll no",
+    "sap id",
+    "sapid",
+    "b.tech",
+    "btech",
+    "academic",
+    "department",
+    "faculty",
+    "library",
+)
+
+_dynamodb = boto3.resource("dynamodb")
+_users_table = _dynamodb.Table(USERS_TABLE)
+_s3 = boto3.client("s3")
+_textract = boto3.client("textract")
+
+
+def _to_json_safe(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        return int(value) if value % 1 == 0 else float(value)
+    if isinstance(value, list):
+        return [_to_json_safe(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _to_json_safe(v) for k, v in value.items()}
+    return value
+
+
+def _response(status_code: int, body: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "statusCode": status_code,
+        "headers": {
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": "*",
+        },
+        "body": json.dumps(_to_json_safe(body)),
+    }
+
+
+def _parse_body(event: dict[str, Any]) -> dict[str, Any]:
+    raw_body = event.get("body")
+    if not raw_body:
+        return {}
+    if event.get("isBase64Encoded"):
+        raw_body = base64.b64decode(raw_body).decode("utf-8")
+    return json.loads(raw_body)
+
+
+def _handle_presign(user_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    content_type = (body.get("content_type") or "image/jpeg").strip().lower()
+    if content_type not in ALLOWED_CONTENT_TYPES:
+        return _response(
+            400,
+            {"error": "Unsupported file format. Only image/jpeg and image/png are allowed."},
+        )
+
+    file_size = body.get("file_size")
+    if file_size is not None and int(file_size) > MAX_UPLOAD_BYTES:
+        return _response(400, {"error": "Image exceeds 5 MB limit. Please compress and retry."})
+
+    ext = ALLOWED_CONTENT_TYPES[content_type]
+    s3_key = f"id-cards/{user_id}/{uuid.uuid4().hex}.{ext}"
+    upload_url = _s3.generate_presigned_url(
+        ClientMethod="put_object",
+        Params={
+            "Bucket": UPLOADS_BUCKET,
+            "Key": s3_key,
+            "ContentType": content_type,
+        },
+        ExpiresIn=300,
+    )
+    return _response(
+        200,
+        {
+            "upload_url": upload_url,
+            "s3_key": s3_key,
+            "expires_in": 300,
+        },
+    )
+
+
+def _upsert_user_fields(
+    user_id: str,
+    email: str,
+    body: dict[str, Any],
+    mark_verified: bool = False,
+) -> dict[str, Any]:
+    now_ms = int(time.time() * 1000)
+    existing = _users_table.get_item(Key={"user_id": user_id}).get("Item")
+
+    gender = body.get("gender")
+    if gender is not None:
+        gender = str(gender).strip().upper()
+        if gender not in ("M", "F"):
+            raise ValueError("gender must be 'M' or 'F'")
+
+    payment_pref = body.get("payment_pref")
+    if payment_pref is not None:
+        payment_pref = str(payment_pref).strip().upper()
+        if payment_pref not in ("UPI", "CASH"):
+            raise ValueError("payment_pref must be 'UPI' or 'CASH'")
+
+    upi_id = body.get("upi_id")
+    if upi_id is not None:
+        upi_id = str(upi_id).strip()
+
+    if not existing:
+        item = {
+            "user_id": user_id,
+            "email": email,
+            "gender": gender,
+            "verified": bool(mark_verified),
+            "payment_pref": payment_pref or "UPI",
+            "upi_id": upi_id or "",
+            "strikes": 0,
+            "banned": False,
+            "active_pool_id": None,
+            "created_at": now_ms,
+        }
+        _users_table.put_item(Item=item)
+        return item
+
+    updates: list[str] = []
+    values: dict[str, Any] = {}
+    if mark_verified:
+        updates.append("verified = :verified")
+        values[":verified"] = True
+    if gender is not None:
+        updates.append("gender = :gender")
+        values[":gender"] = gender
+    if payment_pref is not None:
+        updates.append("payment_pref = :payment_pref")
+        values[":payment_pref"] = payment_pref
+    if upi_id is not None:
+        updates.append("upi_id = :upi_id")
+        values[":upi_id"] = upi_id
+    if email and not existing.get("email"):
+        updates.append("email = :email")
+        values[":email"] = email
+
+    if not updates:
+        return existing
+
+    resp = _users_table.update_item(
+        Key={"user_id": user_id},
+        UpdateExpression="SET " + ", ".join(updates),
+        ExpressionAttributeValues=values,
+        ReturnValues="ALL_NEW",
+    )
+    return resp["Attributes"]
+
+
+def _extract_id_keywords(text: str) -> list[str]:
+    normalized = re.sub(r"\s+", " ", text.lower())
+    matched: list[str] = []
+    for kw in STRONG_KEYWORDS + SUPPORTING_KEYWORDS:
+        if kw in normalized and kw not in matched:
+            matched.append(kw)
+    return matched
+
+
+def _is_valid_college_id(matched: list[str]) -> bool:
+    if any(kw in STRONG_KEYWORDS for kw in matched):
+        return True
+    return len(matched) >= 2
+
+
+def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
+    """Handle presigned URL generation, onboarding profile updates, and Textract ID verification."""
+    claims = (
+        event.get("requestContext", {})
+        .get("authorizer", {})
+        .get("jwt", {})
+        .get("claims", {})
+    )
+    user_id = claims.get("sub")
+    if not user_id:
+        return _response(401, {"error": "Unauthorized: missing Cognito sub claim"})
+
+    email = (claims.get("email") or "").strip().lower()
+
+    try:
+        body = _parse_body(event)
+    except (ValueError, json.JSONDecodeError):
+        return _response(400, {"error": "Invalid JSON body"})
+
+    action = (body.get("action") or "").strip().lower()
+
+    if action == "presign":
+        return _handle_presign(user_id, body)
+
+    if action == "update_profile":
+        try:
+            user = _upsert_user_fields(user_id, email, body, mark_verified=False)
+        except ValueError as exc:
+            return _response(400, {"error": str(exc)})
+        return _response(200, {"user": user})
+
+    s3_key = (body.get("s3_key") or "").strip()
+    image_base64 = body.get("image_base64")
+
+    if not s3_key and not image_base64:
+        return _response(
+            400,
+            {"error": "Provide s3_key (or image_base64) for ID verification, or action='presign'."},
+        )
+
+    try:
+        if s3_key:
+            expected_prefix = f"id-cards/{user_id}/"
+            if not s3_key.startswith(expected_prefix):
+                return _response(403, {"error": "Forbidden s3_key prefix"})
+            head = _s3.head_object(Bucket=UPLOADS_BUCKET, Key=s3_key)
+            if head.get("ContentLength", 0) > MAX_UPLOAD_BYTES:
+                return _response(400, {"error": "Uploaded image exceeds 5 MB limit"})
+            document = {"S3Object": {"Bucket": UPLOADS_BUCKET, "Name": s3_key}}
+        else:
+            raw_b64 = image_base64.split(",", 1)[-1]
+            image_bytes = base64.b64decode(raw_b64)
+            if len(image_bytes) > MAX_UPLOAD_BYTES:
+                return _response(400, {"error": "Uploaded image exceeds 5 MB limit"})
+            document = {"Bytes": image_bytes}
+
+        ocr_resp = _textract.detect_document_text(Document=document)
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "TextractError")
+        return _response(422, {"error": f"Unable to process ID image ({code}). Upload a clear JPG/PNG."})
+    except Exception:
+        return _response(400, {"error": "Invalid image payload"})
+
+    lines = [
+        block.get("Text", "")
+        for block in ocr_resp.get("Blocks", [])
+        if block.get("BlockType") == "LINE"
+    ]
+    full_text = " ".join(lines)
+    matched_keywords = _extract_id_keywords(full_text)
+
+    if not _is_valid_college_id(matched_keywords):
+        return _response(
+            422,
+            {
+                "verified": False,
+                "error": (
+                    "Could not verify College ID card — ensure student and college/university "
+                    "text is clearly visible and retry."
+                ),
+            },
+        )
+
+    try:
+        user = _upsert_user_fields(user_id, email, body, mark_verified=True)
+    except ValueError as exc:
+        return _response(400, {"error": str(exc)})
+
+    return _response(
+        200,
+        {
+            "verified": True,
+            "matched_keywords": matched_keywords,
+            "user": user,
+        },
+    )
