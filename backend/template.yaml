@@ -1,0 +1,428 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  GatePool — Winter Hacks 2026 Serverless Backend (ap-south-1, AWS Free Tier).
+  Cognito Auth + Pre-Signup domain trigger, DynamoDB Users & ActivePools (TTL),
+  S3 ephemeral uploads bucket, and HTTP API Gateway with Python 3.12 Lambdas.
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 15
+    MemorySize: 256
+    Architectures:
+      - x86_64
+    Environment:
+      Variables:
+        USERS_TABLE: !Ref UsersTable
+        POOLS_TABLE: !Ref ActivePoolsTable
+        UPLOADS_BUCKET: !Ref UploadsBucket
+        ALLOWED_DOMAINS: ".edu.in,.ac.in,@nmims.edu.in,@svkm.ac.in"
+
+Resources:
+  # ============================================================================
+  # 1. Cognito User Pool & Pre-Signup Domain Whitelist Trigger
+  # ============================================================================
+  AuthTriggerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: handlers/
+      Handler: auth_trigger.handler
+      Description: Cognito Pre-Signup trigger enforcing institutional email domain whitelist.
+
+  CognitoUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "${AWS::StackName}-users"
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Mutable: true
+          Required: true
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: false
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+      VerificationMessageTemplate:
+        DefaultEmailOption: CONFIRM_WITH_CODE
+        EmailSubject: "GatePool — Your 6-digit Verification Code"
+        EmailMessage: "Your GatePool verification code is {####}. Valid for campus gate pooling."
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      LambdaConfig:
+        PreSignUp: !GetAtt AuthTriggerFunction.Arn
+
+  AuthTriggerInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref AuthTriggerFunction
+      Principal: cognito-idp.amazonaws.com
+      SourceArn: !GetAtt CognitoUserPool.Arn
+
+  CognitoUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub "${AWS::StackName}-web-client"
+      UserPoolId: !Ref CognitoUserPool
+      GenerateSecret: false
+      PreventUserExistenceErrors: ENABLED
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+        - ALLOW_CUSTOM_AUTH
+      TokenValidityUnits:
+        AccessToken: hours
+        IdToken: hours
+        RefreshToken: days
+      AccessTokenValidity: 24
+      IdTokenValidity: 24
+      RefreshTokenValidity: 30
+
+  # ============================================================================
+  # 2. DynamoDB Tables (Users & ActivePools with TTL)
+  # ============================================================================
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-Users"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: user_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: user_id
+          KeyType: HASH
+
+  ActivePoolsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-ActivePools"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pool_id
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: created_at
+          AttributeType: N
+      KeySchema:
+        - AttributeName: pool_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: StatusIndex
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  # ============================================================================
+  # 3. S3 Ephemeral Uploads Bucket (CORS + 1-Day Lifecycle Rule)
+  # ============================================================================
+  UploadsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-uploads-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - "*"
+            AllowedMethods:
+              - GET
+              - PUT
+              - POST
+              - HEAD
+            AllowedOrigins:
+              - "*"
+            ExposedHeaders:
+              - ETag
+            MaxAge: 3600
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteUploadsAfterOneDay
+            Status: Enabled
+            ExpirationInDays: 1
+
+  # ============================================================================
+  # 4. HTTP API Gateway with Cognito JWT Authorizer
+  # ============================================================================
+  GatePoolApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      CorsConfiguration:
+        AllowOrigins:
+          - "*"
+        AllowMethods:
+          - GET
+          - POST
+          - PUT
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+          - X-Amz-Date
+          - X-Api-Key
+        MaxAge: 3600
+      Auth:
+        DefaultAuthorizer: CognitoAuthorizer
+        Authorizers:
+          CognitoAuthorizer:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${CognitoUserPool}"
+              audience:
+                - !Ref CognitoUserPoolClient
+
+  # ============================================================================
+  # 5. Lambda Functions & API Routes
+  # ============================================================================
+  GetMeActivePoolFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: handlers/
+      Handler: get_me_active_pool.handler
+      Description: Recover active pool session and user profile for authenticated student.
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsersTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+                - dynamodb:Scan
+              Resource:
+                - !GetAtt ActivePoolsTable.Arn
+                - !Sub "${ActivePoolsTable.Arn}/index/*"
+      Events:
+        GetMeActivePool:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GatePoolApi
+            Path: /me/active-pool
+            Method: GET
+
+  VerifyIdFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: handlers/
+      Handler: verify_id.handler
+      Timeout: 25
+      Description: Generate S3 presigned URL and run Amazon Textract College ID OCR fallback.
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsersTable.Arn
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+                - s3:GetObject
+              Resource: !Sub "${UploadsBucket.Arn}/*"
+            - Effect: Allow
+              Action:
+                - textract:DetectDocumentText
+              Resource: "*"
+      Events:
+        VerifyId:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GatePoolApi
+            Path: /verify-id
+            Method: POST
+
+  MatchFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: handlers/
+      Handler: match.handler
+      Description: Matching engine with priority=1 Captain-First queue, strict partition, and idempotency.
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsersTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt ActivePoolsTable.Arn
+                - !Sub "${ActivePoolsTable.Arn}/index/*"
+      Events:
+        Match:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GatePoolApi
+            Path: /match
+            Method: POST
+
+  DepartTwoFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: handlers/
+      Handler: depart_two.handler
+      Description: Mutual 2-rider lock (50/50 split) when both riders vote.
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt ActivePoolsTable.Arn
+      Events:
+        DepartTwo:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GatePoolApi
+            Path: /depart-two
+            Method: POST
+
+  KeepWaitingFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: handlers/
+      Handler: keep_waiting.handler
+      Description: Retain 2/3 room and reset 5-minute countdown timer upon mutual agreement.
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt ActivePoolsTable.Arn
+      Events:
+        KeepWaiting:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GatePoolApi
+            Path: /keep-waiting
+            Method: POST
+
+  LeaveRoomFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: handlers/
+      Handler: leave_room.handler
+      Description: Leave room with zero strike penalty and append user_id to excluded_users.
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsersTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt ActivePoolsTable.Arn
+      Events:
+        LeaveRoom:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GatePoolApi
+            Path: /leave-room
+            Method: POST
+
+  GetPoolFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: handlers/
+      Handler: get_pool.handler
+      Description: Fetch full ephemeral pool state by pool_id.
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt ActivePoolsTable.Arn
+      Events:
+        GetPool:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GatePoolApi
+            Path: /pool/{id}
+            Method: GET
+
+  PoolChatFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: handlers/
+      Handler: pool_chat.handler
+      Description: Post ephemeral text messages and 1-tap tactical chips to pool room.
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt UsersTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt ActivePoolsTable.Arn
+      Events:
+        PoolChat:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GatePoolApi
+            Path: /pool/{id}/chat
+            Method: POST
+
+Outputs:
+  ApiUrl:
+    Description: HTTP API Gateway endpoint URL
+    Value: !Sub "https://${GatePoolApi}.execute-api.${AWS::Region}.amazonaws.com"
+  UserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref CognitoUserPool
+  UserPoolClientId:
+    Description: Cognito User Pool Web Client ID
+    Value: !Ref CognitoUserPoolClient
+  UploadsBucketName:
+    Description: S3 Bucket for temporary ID & ride screenshot uploads
+    Value: !Ref UploadsBucket
+  UsersTableName:
+    Description: DynamoDB Users table name
+    Value: !Ref UsersTable
+  ActivePoolsTableName:
+    Description: DynamoDB ActivePools table name
+    Value: !Ref ActivePoolsTable
+  Region:
+    Description: Deployed AWS Region
+    Value: !Ref AWS::Region
