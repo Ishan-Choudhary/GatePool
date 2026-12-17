@@ -1,0 +1,168 @@
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  background: #E5E4DF;
+  color: #111111;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.mono { font-family: 'JetBrains Mono', monospace; font-variant-numeric: tabular-nums; }
+.hidden { display: none !important; }
+
+/* Phone Shell */
+.app-shell {
+  width: 100%;
+  max-width: 430px;
+  min-height: 730px;
+  background: #F7F6F2;
+  border: 2px solid #111111;
+  border-radius: 18px;
+  box-shadow: 6px 6px 0 #111111;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  transition: background 0.15s ease;
+}
+.app-shell.women-mode { background: #FDF2F8; }
+
+header {
+  padding: 12px 16px;
+  border-bottom: 2px solid #111111;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.logo-wrap { display: flex; align-items: center; gap: 8px; }
+.logo-badge {
+  background: #111111;
+  color: #F59E0B;
+  font-weight: 800;
+  font-size: 13px;
+  padding: 3px 7px;
+  border-radius: 5px;
+}
+.logo-text { font-weight: 800; font-size: 17px; letter-spacing: -0.02em; }
+.header-pills { display: flex; align-items: center; gap: 6px; }
+.verified-pill {
+  font-size: 11px;
+  font-weight: 700;
+  background: #DCFCE7;
+  color: #15803D;
+  border: 1.5px solid #15803D;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+.pay-pill {
+  font-size: 11px;
+  font-weight: 800;
+  background: #fff;
+  border: 1.5px solid #111111;
+  padding: 2px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+main {
+  padding: 16px;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.label {
+  font-size: 11px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #525252;
+  margin-bottom: 6px;
+}
+
+.brutal-card {
+  border: 2px solid #111111;
+  box-shadow: 3px 3px 0 #111111;
+  border-radius: 12px;
+  background: #ffffff;
+}
+.brutal-btn {
+  border: 2px solid #111111;
+  box-shadow: 3px 3px 0 #111111;
+  border-radius: 12px;
+  font-weight: 800;
+  cursor: pointer;
+  transition: transform 0.08s ease, box-shadow 0.08s ease;
+}
+.brutal-btn:active {
+  transform: translate(2px, 2px);
+  box-shadow: 1px 1px 0 #111111;
+}
+
+/* Hub Cards */
+.hub-list { display: flex; flex-direction: column; gap: 10px; margin-bottom: 16px; }
+.hub-card {
+  padding: 13px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+}
+.hub-card.selected { background: #F59E0B; }
+.hub-title { font-weight: 800; font-size: 15px; display: flex; align-items: center; gap: 6px; }
+.line-tag {
+  font-size: 10px;
+  font-weight: 800;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #E5E5E5;
+  color: #111111;
+}
+.hub-card.selected .line-tag { background: #111111; color: #fff; }
+.hub-sub { font-size: 12px; font-weight: 600; color: #404040; margin-top: 3px; }
+.hub-card.selected .hub-sub { color: #111111; }
+.hub-price { font-size: 21px; font-weight: 800; text-align: right; }
+.hub-solo { font-size: 10px; font-weight: 700; text-transform: uppercase; color: #525252; text-align: right; }
+.hub-card.selected .hub-solo { color: #111111; }
+
+/* Partition Toggle */
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 16px; }
+.part-btn { padding: 10px; font-size: 12px; background: #fff; color: #111111; }
+.part-btn.active-any { background: #111111; color: #fff; }
+.part-btn.women-text { color: #9D174D; }
+.part-btn.active-women { background: #9D174D; color: #fff; }
+
+/* Footer Area */
+.footer-cta { border-top: 2px solid #111111; padding-top: 12px; display: flex; flex-direction: column; gap: 10px; }
+.primary-cta {
+  width: 100%;
+  background: #F59E0B;
+  color: #111111;
+  padding: 14px;
+  font-size: 15px;
+}
+.secondary-link {
+  background: none;
+  border: none;
+  text-decoration: underline;
+  font-size: 12px;
+  font-weight: 700;
+  color: #262626;
+  cursor: pointer;
+}
+
+/* Input Fields */
+.brutal-input {
+  width: 100%;
+  border: 2px solid #111;
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 14px;
+  font-family: inherit;
+  background: #fff;
+  margin-bottom: 12px;
+}
+.brutal-input:focus { outline: none; border-color: #F59E0B; }
