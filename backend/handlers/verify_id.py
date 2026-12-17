@@ -10,8 +10,10 @@ from decimal import Decimal
 from typing import Any
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import ClientError
 
+AWS_REGION = os.environ.get("AWS_REGION", "ap-south-1")
 USERS_TABLE = os.environ["USERS_TABLE"]
 UPLOADS_BUCKET = os.environ["UPLOADS_BUCKET"]
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
@@ -51,7 +53,12 @@ SUPPORTING_KEYWORDS = (
 
 _dynamodb = boto3.resource("dynamodb")
 _users_table = _dynamodb.Table(USERS_TABLE)
-_s3 = boto3.client("s3")
+_s3 = boto3.client(
+    "s3",
+    region_name=AWS_REGION,
+    endpoint_url=f"https://s3.{AWS_REGION}.amazonaws.com",
+    config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}),
+)
 _textract = boto3.client("textract")
 
 

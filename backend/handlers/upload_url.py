@@ -7,7 +7,9 @@ import uuid
 from typing import Any
 
 import boto3
+from botocore.config import Config
 
+AWS_REGION = os.environ.get("AWS_REGION", "ap-south-1")
 UPLOADS_BUCKET = os.environ["UPLOADS_BUCKET"]
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 PRESIGN_EXPIRES_SECONDS = 300
@@ -28,7 +30,12 @@ PURPOSE_FOLDERS = {
     "screenshot": "ride-screenshots",
 }
 
-_s3 = boto3.client("s3")
+_s3 = boto3.client(
+    "s3",
+    region_name=AWS_REGION,
+    endpoint_url=f"https://s3.{AWS_REGION}.amazonaws.com",
+    config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}),
+)
 
 
 def _response(status_code: int, body: dict[str, Any]) -> dict[str, Any]:
