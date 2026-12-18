@@ -61,6 +61,10 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
   const [showClaimModal, setShowClaimModal] = useState(false);
   const [claimStep, setClaimStep] = useState('');
   const [meetupCodeInput, setMeetupCodeInput] = useState('');
+  const [showUpiFallback, setShowUpiFallback] = useState(false);
+  const [copiedUpi, setCopiedUpi] = useState(false);
+  const [strikeFeedback, setStrikeFeedback] = useState('');
+  const [confirmDispute, setConfirmDispute] = useState(false);
 
   const chatListRef = useRef(null);
 
@@ -157,14 +161,22 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
 
   const isCaptain = Boolean(currentUserId && pool.captain_id === currentUserId);
   const captainRider = riders.find((r) => r.user_id === pool.captain_id) || null;
+  const meRider = riders.find((r) => r.user_id === currentUserId) || null;
+  const coRiders = riders.filter((r) => r.user_id !== pool.captain_id);
   const captainName = formatRiderName(captainRider, currentUserId);
+  const captainUpiId = captainRider?.upi_id || '';
   const perRiderFare =
     pool.per_rider_fare ??
     (pool.locked_fare ? Math.round((Number(pool.locked_fare) / Math.max(1, riders.length)) * 100) / 100 : 0);
 
+  const upiDeepLink = captainUpiId
+    ? `upi://pay?pa=${encodeURIComponent(captainUpiId)}&pn=${encodeURIComponent(captainName)}&am=${encodeURIComponent(String(perRiderFare))}&cu=INR&tn=${encodeURIComponent(`GatePool-${pool.pool_id}`)}`
+    : '';
+
   const departTwoVotes = pool.depart_two_votes || [];
   const keepWaitingVotes = pool.keep_waiting_votes || [];
   const surgeConfirmVotes = pool.surge_confirm_votes || [];
+  const reportedUsers = pool.reported_users || [];
   const hasVotedDepartTwo = departTwoVotes.includes(currentUserId);
   const hasVotedKeepWaiting = keepWaitingVotes.includes(currentUserId);
   const hasConfirmedSurge = surgeConfirmVotes.includes(currentUserId);
@@ -373,6 +385,70 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
       }
     } catch (err) {
       setError(err.message || 'Could not revert Captain claim');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleSettle = async (method) => {
+    setError('');
+    setIsSubmitting(true);
+    try {
+      const res = await apiCall('/settle', {
+        method: 'POST',
+        body: JSON.stringify({
+          pool_id: pool.pool_id,
+          method,
+        }),
+      });
+      if (res.pool) {
+        setPool(res.pool);
+        onPoolUpdated?.(res.pool);
+      }
+    } catch (err) {
+      setError(err.message || 'Could not complete settlement');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleCopyUpi = async () => {
+    if (!captainUpiId) return;
+    try {
+      await navigator.clipboard.writeText(captainUpiId);
+      setCopiedUpi(true);
+      setTimeout(() => setCopiedUpi(false), 2000);
+    } catch {
+      setError(`Copy UPI ID manually: ${captainUpiId}`);
+    }
+  };
+
+  const handleStrike = async (targetUserId, reason) => {
+    if (!targetUserId) return;
+    setError('');
+    setStrikeFeedback('');
+    setIsSubmitting(true);
+    try {
+      const res = await apiCall('/strike', {
+        method: 'POST',
+        body: JSON.stringify({
+          pool_id: pool.pool_id,
+          target_user_id: targetUserId,
+          reason,
+        }),
+      });
+      if (res.pool) {
+        setPool(res.pool);
+        onPoolUpdated?.(res.pool);
+      }
+      setConfirmDispute(false);
+      setStrikeFeedback(
+        res.banned
+          ? `Report recorded (${reason}) — user account suspended.`
+          : `Report recorded (${reason}) — strike ${res.strikes}/2 applied.`
+      );
+    } catch (err) {
+      setError(err.message || 'Could not submit report');
     } finally {
       setIsSubmitting(false);
     }
@@ -804,6 +880,268 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
             {renderEphemeralChat()}
           </>
         )}
+
+        {/* STATUS: MEETUP_VERIFIED / SETTLED (PAGE 5 — PAY-BEFORE-YOU-SIT) */}
+        {(status === 'MEETUP_VERIFIED' || status === 'SETTLED') && (
+          <>
+            <div className="brutal-card green-card">
+              <div className="mono" style={{ fontSize: '11px', fontWeight: 800, opacity: 0.9 }}>
+                ● MEETUP VERIFIED AT GATE
+              </div>
+              <h2 style={{ fontSize: '20px', fontWeight: 800, margin: '4px 0' }}>
+                All {riders.length} Riders Present!
+              </h2>
+              <p style={{ fontSize: '12px', lineHeight: 1.4, opacity: 0.95 }}>
+                Vehicle <b className="mono">{pool.vehicle_no || 'VERIFIED'}</b> is at <b>{landmark}</b>.{' '}
+                {isCaptain
+                  ? 'Confirm co-rider transfers before boarding.'
+                  : `Complete your ₹${perRiderFare} transfer and show the green tick before boarding.`}
+              </p>
+            </div>
+
+            {strikeFeedback && (
+              <div
+                style={{
+                  background: '#FEF3C7',
+                  border: '1.5px solid #111111',
+                  color: '#111111',
+                  padding: '8px 10px',
+                  borderRadius: '8px',
+                  fontSize: '12px',
+                  fontWeight: 700,
+                  marginBottom: '12px',
+                }}
+              >
+                {strikeFeedback}
+              </div>
+            )}
+
+            {/* CO-RIDER SETTLEMENT FLOW */}
+            {!isCaptain && (
+              <div className="brutal-card pay-card">
+                {meRider?.paid ? (
+                  <>
+                    <div
+                      style={{
+                        display: 'inline-block',
+                        background: '#DCFCE7',
+                        color: '#15803D',
+                        border: '2px solid #15803D',
+                        borderRadius: '999px',
+                        padding: '4px 12px',
+                        fontSize: '12px',
+                        fontWeight: 800,
+                        marginBottom: '8px',
+                      }}
+                    >
+                      ✓ BOARDING PASS UNLOCKED
+                    </div>
+                    <div className="big-fare mono" style={{ color: '#15803D' }}>
+                      ₹{Number(perRiderFare).toFixed(2)}
+                    </div>
+                    <p style={{ fontSize: '12px', fontWeight: 700, color: '#262626', marginBottom: '14px' }}>
+                      Paid via <b>{meRider.payment_method || 'UPI'}</b> to Captain {captainName}. Show this green screen &amp; board!
+                    </p>
+                    <button
+                      type="button"
+                      className="brutal-btn primary-cta"
+                      onClick={onExitedPool}
+                    >
+                      DONE — BACK TO DISPATCH →
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <div className="label">Pay Captain {captainName}</div>
+                    <div className="big-fare mono">₹{Number(perRiderFare).toFixed(2)}</div>
+                    <div className="mono" style={{ fontSize: '11px', color: '#525252', wordBreak: 'break-all' }}>
+                      {captainUpiId ? `upi://pay?pa=${captainUpiId}&am=${perRiderFare}` : 'Pay via UPI or Cash at gate'}
+                    </div>
+
+                    {upiDeepLink ? (
+                      <a
+                        href={upiDeepLink}
+                        onClick={() => setShowUpiFallback(true)}
+                        className="brutal-btn upi-link-btn"
+                      >
+                        PAY ₹{perRiderFare} VIA UPI APP →
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setShowUpiFallback(true)}
+                        className="brutal-btn upi-link-btn"
+                        style={{ width: '100%' }}
+                      >
+                        SHOW CAPTAIN UPI / CASH DETAILS →
+                      </button>
+                    )}
+
+                    {(showUpiFallback || !upiDeepLink) && (
+                      <div
+                        style={{
+                          background: '#FFFBEB',
+                          border: '1.5px solid #111111',
+                          borderRadius: '10px',
+                          padding: '10px',
+                          marginBottom: '10px',
+                          textAlign: 'left',
+                        }}
+                      >
+                        <div className="label" style={{ marginBottom: '4px' }}>
+                          Desktop / Manual UPI Fallback
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                          <div>
+                            <div className="mono" style={{ fontSize: '13px', fontWeight: 800 }}>
+                              {captainUpiId || 'No UPI ID saved on profile'}
+                            </div>
+                            <div style={{ fontSize: '11px', color: '#525252', fontWeight: 600 }}>
+                              Amount: ₹{perRiderFare}
+                            </div>
+                          </div>
+                          {captainUpiId && (
+                            <button
+                              type="button"
+                              className="brutal-btn"
+                              onClick={handleCopyUpi}
+                              style={{
+                                background: '#111111',
+                                color: '#F59E0B',
+                                padding: '6px 10px',
+                                fontSize: '11px',
+                                borderRadius: '8px',
+                              }}
+                            >
+                              {copiedUpi ? '✓ COPIED' : 'COPY UPI'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '6px' }}>
+                      <button
+                        type="button"
+                        className="brutal-btn"
+                        disabled={isSubmitting}
+                        onClick={() => handleSettle('UPI')}
+                        style={{
+                          width: '100%',
+                          background: '#F7F6F2',
+                          color: '#111111',
+                          padding: '11px',
+                          fontSize: '12px',
+                        }}
+                      >
+                        {isSubmitting ? 'CONFIRMING...' : '✓ I HAVE PAID — SHOW BOARDING PASS'}
+                      </button>
+
+                      <button
+                        type="button"
+                        className="brutal-btn"
+                        disabled={isSubmitting}
+                        onClick={() => handleSettle('CASH')}
+                        style={{
+                          width: '100%',
+                          background: '#FFFFFF',
+                          color: '#111111',
+                          padding: '10px',
+                          fontSize: '12px',
+                        }}
+                      >
+                        💵 HAND ₹{perRiderFare} CASH AT GATE
+                      </button>
+
+                      {!showUpiFallback && upiDeepLink && (
+                        <button
+                          type="button"
+                          className="secondary-link"
+                          onClick={() => setShowUpiFallback(true)}
+                        >
+                          On desktop? Copy Captain&apos;s UPI ID manually
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* CAPTAIN SETTLEMENT & STRIKE TRACKER */}
+            {isCaptain && (
+              <div className="brutal-card" style={{ padding: '14px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+                  <div className="label" style={{ marginBottom: 0 }}>Co-Rider Settlement Tracker</div>
+                  <span className="mono" style={{ fontSize: '11px', fontWeight: 800 }}>
+                    ₹{perRiderFare} EACH
+                  </span>
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  {coRiders.map((rider) => {
+                    const isReported = reportedUsers.includes(rider.user_id);
+                    return (
+                      <div
+                        key={rider.user_id}
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          padding: '9px 10px',
+                          border: '1.5px solid #111111',
+                          borderRadius: '8px',
+                          background: rider.paid ? '#DCFCE7' : '#F7F6F2',
+                        }}
+                      >
+                        <div>
+                          <div style={{ fontWeight: 800, fontSize: '13px' }}>
+                            {formatRiderName(rider, currentUserId)}
+                          </div>
+                          <div className="mono" style={{ fontSize: '11px', fontWeight: 700, color: rider.paid ? '#15803D' : '#92400E' }}>
+                            {rider.paid
+                              ? `✓ PAID (${rider.payment_method || 'UPI'})`
+                              : `⧗ UNPAID (${rider.payment_pref || 'UPI'})`}
+                          </div>
+                        </div>
+
+                        {!rider.paid && (
+                          <button
+                            type="button"
+                            disabled={isSubmitting || isReported}
+                            onClick={() => handleStrike(rider.user_id, 'NO_SHOW')}
+                            className="brutal-btn"
+                            style={{
+                              background: isReported ? '#E5E5E5' : '#FEE2E2',
+                              color: isReported ? '#525252' : '#DC2626',
+                              borderColor: isReported ? '#737373' : '#DC2626',
+                              padding: '6px 9px',
+                              fontSize: '11px',
+                              borderRadius: '8px',
+                            }}
+                          >
+                            {isReported ? '✓ REPORTED' : 'REPORT NO-SHOW'}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {status === 'SETTLED' && (
+                  <button
+                    type="button"
+                    className="brutal-btn primary-cta"
+                    style={{ marginTop: '12px' }}
+                    onClick={onExitedPool}
+                  >
+                    ✓ ALL PAID — DONE &amp; BACK TO DISPATCH →
+                  </button>
+                )}
+              </div>
+            )}
+          </>
+        )}
       </div>
 
       {/* FOOTER CTAs */}
@@ -860,31 +1198,149 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
         )}
 
         {status === 'CAPTAIN_CLAIMED' && (
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <button
-              type="button"
-              disabled={isSubmitting || (!isCaptain && !isCaptainTimedOut)}
-              onClick={handleDriverCancelled}
-              style={{
-                background: 'none',
-                border: 'none',
-                color: '#DC2626',
-                fontWeight: 800,
-                fontSize: '12px',
-                textDecoration: 'underline',
-                cursor: isCaptain || isCaptainTimedOut ? 'pointer' : 'not-allowed',
-                opacity: isCaptain || isCaptainTimedOut ? 1 : 0.55,
-              }}
-            >
-              {isCaptain
-                ? '⚠️ Driver Cancelled — Re-Swarm Pool'
-                : isCaptainTimedOut
-                  ? '⚠️ Captain No-Show — Re-Swarm Pool'
-                  : `⚠️ Re-Swarm Available in ${formatCountdown(captainTimeoutMs || 0)}`}
-            </button>
-            <span style={{ fontSize: '11px', fontWeight: 700, color: '#525252' }}>
-              Payment Locked
-            </span>
+          <div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <button
+                type="button"
+                disabled={isSubmitting || (!isCaptain && !isCaptainTimedOut)}
+                onClick={handleDriverCancelled}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  color: '#DC2626',
+                  fontWeight: 800,
+                  fontSize: '12px',
+                  textDecoration: 'underline',
+                  cursor: isCaptain || isCaptainTimedOut ? 'pointer' : 'not-allowed',
+                  opacity: isCaptain || isCaptainTimedOut ? 1 : 0.55,
+                }}
+              >
+                {isCaptain
+                  ? '⚠️ Driver Cancelled — Re-Swarm Pool'
+                  : isCaptainTimedOut
+                    ? '⚠️ Captain No-Show — Re-Swarm Pool'
+                    : `⚠️ Re-Swarm Available in ${formatCountdown(captainTimeoutMs || 0)}`}
+              </button>
+
+              {!isCaptain && !reportedUsers.includes(pool.captain_id) ? (
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={() => setConfirmDispute((v) => !v)}
+                  style={{
+                    background: 'none',
+                    border: 'none',
+                    fontSize: '11px',
+                    fontWeight: 800,
+                    color: '#525252',
+                    textDecoration: 'underline',
+                    cursor: 'pointer',
+                  }}
+                >
+                  Dispute Fare
+                </button>
+              ) : (
+                <span style={{ fontSize: '11px', fontWeight: 700, color: '#525252' }}>
+                  Payment Locked
+                </span>
+              )}
+            </div>
+
+            {confirmDispute && !isCaptain && (
+              <div
+                style={{
+                  marginTop: '8px',
+                  padding: '8px 10px',
+                  background: '#FEE2E2',
+                  border: '1.5px solid #DC2626',
+                  borderRadius: '8px',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: '8px',
+                }}
+              >
+                <span style={{ fontSize: '11px', fontWeight: 700, color: '#991B1B' }}>
+                  Report fare fraud? Instant ban on Captain.
+                </span>
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={() => handleStrike(pool.captain_id, 'FARE_FRAUD')}
+                  className="brutal-btn"
+                  style={{
+                    background: '#DC2626',
+                    color: '#FFFFFF',
+                    padding: '5px 10px',
+                    fontSize: '11px',
+                    borderRadius: '6px',
+                  }}
+                >
+                  CONFIRM DISPUTE
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {(status === 'MEETUP_VERIFIED' || status === 'SETTLED') && (
+          <div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '11px', fontWeight: 700, color: '#525252' }}>
+              <span>Auto-destructs in 15 mins · Zero phone numbers shared</span>
+              {!isCaptain && !reportedUsers.includes(pool.captain_id) && (
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={() => setConfirmDispute((v) => !v)}
+                  style={{
+                    background: 'none',
+                    border: 'none',
+                    fontSize: '11px',
+                    fontWeight: 800,
+                    color: '#DC2626',
+                    textDecoration: 'underline',
+                    cursor: 'pointer',
+                  }}
+                >
+                  Dispute Fare
+                </button>
+              )}
+            </div>
+
+            {confirmDispute && !isCaptain && (
+              <div
+                style={{
+                  marginTop: '8px',
+                  padding: '8px 10px',
+                  background: '#FEE2E2',
+                  border: '1.5px solid #DC2626',
+                  borderRadius: '8px',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: '8px',
+                }}
+              >
+                <span style={{ fontSize: '11px', fontWeight: 700, color: '#991B1B' }}>
+                  Report fare fraud? Instant ban on Captain.
+                </span>
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={() => handleStrike(pool.captain_id, 'FARE_FRAUD')}
+                  className="brutal-btn"
+                  style={{
+                    background: '#DC2626',
+                    color: '#FFFFFF',
+                    padding: '5px 10px',
+                    fontSize: '11px',
+                    borderRadius: '6px',
+                  }}
+                >
+                  CONFIRM DISPUTE
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>
