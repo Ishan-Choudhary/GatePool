@@ -3,7 +3,7 @@
 import os
 from typing import Any
 
-DEFAULT_ALLOWED_DOMAINS = (".edu.in", ".ac.in", "@nmims.edu.in", "@svkm.ac.in")
+DEFAULT_ALLOWED_DOMAINS = (".edu.in", ".ac.in", "@nmims.edu.in", "@nmims.in", "@svkm.ac.in")
 
 
 def _get_allowed_rules() -> tuple[str, ...]:
@@ -43,7 +43,7 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
 
     if not is_allowed_institutional_email(email):
         raise ValueError(
-            "Only institutional student emails (.edu.in, .ac.in, @nmims.edu.in, @svkm.ac.in) "
+            "Only institutional student emails (.edu.in, .ac.in, @nmims.edu.in, @nmims.in, @svkm.ac.in) "
             "are allowed. Use the College ID Card verification tab instead."
         )
 

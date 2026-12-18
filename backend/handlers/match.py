@@ -17,7 +17,7 @@ USERS_TABLE = os.environ["USERS_TABLE"]
 POOLS_TABLE = os.environ["POOLS_TABLE"]
 ALLOWED_DOMAINS = tuple(
     p.strip().lower()
-    for p in os.environ.get("ALLOWED_DOMAINS", ".edu.in,.ac.in,@nmims.edu.in,@svkm.ac.in").split(",")
+    for p in os.environ.get("ALLOWED_DOMAINS", ".edu.in,.ac.in,@nmims.edu.in,@nmims.in,@svkm.ac.in").split(",")
     if p.strip()
 )
 
@@ -90,14 +90,29 @@ def _ensure_user(user_id: str, email: str) -> dict[str, Any]:
     resp = _users_table.get_item(Key={"user_id": user_id})
     user = resp.get("Item")
     if user:
+        effective_email = email or (user.get("email") or "").strip().lower()
+        institutional = _is_institutional_email(effective_email)
+        already_verified = bool(user.get("verified") or user.get("is_verified"))
+        if (institutional or already_verified) and not (
+            user.get("verified") and user.get("is_verified")
+        ):
+            _users_table.update_item(
+                Key={"user_id": user_id},
+                UpdateExpression="SET verified = :verified, is_verified = :verified",
+                ExpressionAttributeValues={":verified": True},
+            )
+            user["verified"] = True
+            user["is_verified"] = True
         return user
 
     now_ms = int(time.time() * 1000)
+    institutional = _is_institutional_email(email)
     new_user = {
         "user_id": user_id,
         "email": email,
         "gender": None,
-        "verified": _is_institutional_email(email),
+        "verified": institutional,
+        "is_verified": institutional,
         "payment_pref": "UPI",
         "upi_id": "",
         "strikes": 0,
@@ -365,7 +380,7 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     if user.get("banned"):
         return _response(403, {"error": "Account suspended due to repeated strikes."})
 
-    if not user.get("verified"):
+    if not (user.get("verified") or user.get("is_verified")):
         return _response(403, {"error": "Student verification required before joining a pool."})
 
     # Enforce strict partition against authoritative DynamoDB gender (prevent spoofing).

@@ -1,6 +1,7 @@
 """Lambda handler for POST /verify-id (S3 presigned upload + Textract College ID OCR fallback)."""
 
 import base64
+import binascii
 import json
 import os
 import re
@@ -17,6 +18,14 @@ AWS_REGION = os.environ.get("AWS_REGION", "ap-south-1")
 USERS_TABLE = os.environ["USERS_TABLE"]
 UPLOADS_BUCKET = os.environ["UPLOADS_BUCKET"]
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+ID_VERIFICATIONS_PREFIX = "id-verifications/"
+ALLOWED_DOMAINS = tuple(
+    p.strip().lower()
+    for p in os.environ.get(
+        "ALLOWED_DOMAINS", ".edu.in,.ac.in,@nmims.edu.in,@nmims.in,@svkm.ac.in"
+    ).split(",")
+    if p.strip()
+)
 
 ALLOWED_CONTENT_TYPES = {
     "image/jpeg": "jpg",
@@ -92,6 +101,21 @@ def _parse_body(event: dict[str, Any]) -> dict[str, Any]:
     return json.loads(raw_body)
 
 
+def _is_institutional_email(email: str) -> bool:
+    normalized = (email or "").strip().lower()
+    if "@" not in normalized or normalized.count("@") != 1:
+        return False
+    local_part, domain = normalized.split("@", 1)
+    if not local_part or not domain:
+        return False
+    for rule in ALLOWED_DOMAINS:
+        if rule.startswith("@") and f"@{domain}" == rule:
+            return True
+        if rule.startswith(".") and domain.endswith(rule) and len(domain) > len(rule):
+            return True
+    return False
+
+
 def _handle_presign(user_id: str, body: dict[str, Any]) -> dict[str, Any]:
     content_type = (body.get("content_type") or "image/jpeg").strip().lower()
     if content_type not in ALLOWED_CONTENT_TYPES:
@@ -150,12 +174,16 @@ def _upsert_user_fields(
     if upi_id is not None:
         upi_id = str(upi_id).strip()
 
+    institutional = _is_institutional_email(email)
+    verified = bool(mark_verified or institutional)
+
     if not existing:
         item = {
             "user_id": user_id,
             "email": email,
             "gender": gender,
-            "verified": bool(mark_verified),
+            "verified": verified,
+            "is_verified": verified,
             "payment_pref": payment_pref or "UPI",
             "upi_id": upi_id or "",
             "strikes": 0,
@@ -166,12 +194,17 @@ def _upsert_user_fields(
         _users_table.put_item(Item=item)
         return item
 
+    final_verified = bool(
+        verified or existing.get("verified") or existing.get("is_verified")
+    )
     updates: list[str] = []
     values: dict[str, Any] = {}
-    if mark_verified:
-        updates.append("verified = :verified")
+    if final_verified and not (
+        existing.get("verified") and existing.get("is_verified")
+    ):
+        updates.append("verified = :verified, is_verified = :verified")
         values[":verified"] = True
-    if gender is not None:
+    if gender is not None and not existing.get("gender"):
         updates.append("gender = :gender")
         values[":gender"] = gender
     if payment_pref is not None:
@@ -211,19 +244,49 @@ def _is_valid_college_id(matched: list[str]) -> bool:
     return len(matched) >= 2
 
 
+def _claims_from_authorization_header(event: dict[str, Any]) -> dict[str, Any]:
+    headers = event.get("headers") or {}
+    authorization = ""
+    for key, value in headers.items():
+        if str(key).lower() == "authorization":
+            authorization = str(value or "")
+            break
+    if not authorization.lower().startswith("bearer "):
+        return {}
+    token = authorization.split(None, 1)[1].strip()
+    parts = token.split(".")
+    if len(parts) != 3:
+        return {}
+    try:
+        payload = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload).decode("utf-8"))
+    except (ValueError, json.JSONDecodeError, UnicodeDecodeError, binascii.Error):
+        return {}
+    if not isinstance(claims, dict):
+        return {}
+    exp = claims.get("exp")
+    if exp is not None:
+        try:
+            if int(exp) < int(time.time()):
+                return {}
+        except (TypeError, ValueError):
+            return {}
+    return claims
+
+
+def _extract_claims(event: dict[str, Any]) -> dict[str, Any]:
+    request_context = event.get("requestContext") or {}
+    authorizer = request_context.get("authorizer") or {}
+    jwt = authorizer.get("jwt") or {}
+    claims = jwt.get("claims") or {}
+    if isinstance(claims, dict) and claims.get("sub"):
+        return claims
+    return _claims_from_authorization_header(event)
+
+
 def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     """Handle presigned URL generation, onboarding profile updates, and Textract ID verification."""
-    claims = (
-        event.get("requestContext", {})
-        .get("authorizer", {})
-        .get("jwt", {})
-        .get("claims", {})
-    )
-    user_id = claims.get("sub")
-    if not user_id:
-        return _response(401, {"error": "Unauthorized: missing Cognito sub claim"})
-
-    email = (claims.get("email") or "").strip().lower()
+    claims = _extract_claims(event)
 
     try:
         body = _parse_body(event)
@@ -231,11 +294,17 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         return _response(400, {"error": "Invalid JSON body"})
 
     action = (body.get("action") or "").strip().lower()
+    user_id = str(claims.get("sub") or body.get("user_id") or "").strip()
+    email = str(claims.get("email") or body.get("email") or "").strip().lower()
 
     if action == "presign":
+        if not user_id:
+            return _response(401, {"error": "Unauthorized: missing user identity"})
         return _handle_presign(user_id, body)
 
     if action == "update_profile":
+        if not user_id:
+            return _response(401, {"error": "Unauthorized: missing user identity"})
         try:
             user = _upsert_user_fields(user_id, email, body, mark_verified=False)
         except ValueError as exc:
@@ -253,8 +322,10 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
 
     try:
         if s3_key:
-            expected_prefix = f"id-cards/{user_id}/"
-            if not s3_key.startswith(expected_prefix):
+            allowed_prefixes = [ID_VERIFICATIONS_PREFIX]
+            if user_id:
+                allowed_prefixes.append(f"id-cards/{user_id}/")
+            if not any(s3_key.startswith(prefix) for prefix in allowed_prefixes):
                 return _response(403, {"error": "Forbidden s3_key prefix"})
             head = _s3.head_object(Bucket=UPLOADS_BUCKET, Key=s3_key)
             if head.get("ContentLength", 0) > MAX_UPLOAD_BYTES:
@@ -291,6 +362,15 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                     "Could not verify College ID card — ensure student and college/university "
                     "text is clearly visible and retry."
                 ),
+            },
+        )
+
+    if not user_id:
+        return _response(
+            200,
+            {
+                "verified": True,
+                "matched_keywords": matched_keywords,
             },
         )
 

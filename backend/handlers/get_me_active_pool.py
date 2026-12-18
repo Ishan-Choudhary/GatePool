@@ -13,7 +13,7 @@ USERS_TABLE = os.environ["USERS_TABLE"]
 POOLS_TABLE = os.environ["POOLS_TABLE"]
 ALLOWED_DOMAINS = tuple(
     p.strip().lower()
-    for p in os.environ.get("ALLOWED_DOMAINS", ".edu.in,.ac.in,@nmims.edu.in,@svkm.ac.in").split(",")
+    for p in os.environ.get("ALLOWED_DOMAINS", ".edu.in,.ac.in,@nmims.edu.in,@nmims.in,@svkm.ac.in").split(",")
     if p.strip()
 )
 

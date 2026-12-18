@@ -29,13 +29,15 @@ export default function Auth({ onAuthenticated }) {
     });
   };
 
-  const completeLogin = async () => {
+  const completeLogin = async (saveProfile = false) => {
     const token = await loginUser(email.trim(), password);
-    try {
-      await saveOnboarding();
-    } catch (err) {
-      localStorage.removeItem('gatepool_token');
-      throw err;
+    if (saveProfile) {
+      try {
+        await saveOnboarding();
+      } catch (err) {
+        localStorage.removeItem('gatepool_token');
+        throw err;
+      }
     }
     onAuthenticated(token);
   };
@@ -61,7 +63,7 @@ export default function Auth({ onAuthenticated }) {
         setNotice('Account created. Enter the 6-digit OTP sent to your email.');
       } else {
         setEmail(normalizedEmail);
-        await completeLogin();
+        await completeLogin(false);
       }
     } catch (err) {
       setError(err.message || (mode === 'signup' ? 'Sign up failed' : 'Login failed'));
@@ -83,7 +85,7 @@ export default function Auth({ onAuthenticated }) {
     setLoading(true);
     try {
       await confirmSignUp(email.trim(), otp.trim());
-      await completeLogin();
+      await completeLogin(true);
     } catch (err) {
       setError(err.message || 'OTP verification failed');
     } finally {
@@ -125,7 +127,7 @@ export default function Auth({ onAuthenticated }) {
 
     setLoading(true);
     try {
-      const upload = await apiCall('/upload-url', {
+      const upload = await apiCall('/auth/id-upload-url', {
         method: 'POST',
         body: JSON.stringify({
           purpose: 'id_card',
@@ -237,24 +239,28 @@ export default function Auth({ onAuthenticated }) {
               minLength={8}
               required
             />
-            <div className="label">Gender (for Women-Only Partition)</div>
-            <select className="brutal-input" value={gender} onChange={(e) => setGender(e.target.value)}>
-              <option value="M">Male</option>
-              <option value="F">Female</option>
-            </select>
-            <div className="label">Default Payment Preference</div>
-            <select className="brutal-input" value={paymentPref} onChange={(e) => setPaymentPref(e.target.value)}>
-              <option value="UPI">UPI</option>
-              <option value="CASH">Cash</option>
-            </select>
-            <div className="label">UPI ID (Optional)</div>
-            <input
-              type="text"
-              className="brutal-input"
-              placeholder="username@upi"
-              value={upiId}
-              onChange={(e) => setUpiId(e.target.value)}
-            />
+            {mode === 'signup' && (
+              <>
+                <div className="label">Gender (for Women-Only Partition)</div>
+                <select className="brutal-input" value={gender} onChange={(e) => setGender(e.target.value)}>
+                  <option value="M">Male</option>
+                  <option value="F">Female</option>
+                </select>
+                <div className="label">Default Payment Preference</div>
+                <select className="brutal-input" value={paymentPref} onChange={(e) => setPaymentPref(e.target.value)}>
+                  <option value="UPI">UPI</option>
+                  <option value="CASH">Cash</option>
+                </select>
+                <div className="label">UPI ID (Optional)</div>
+                <input
+                  type="text"
+                  className="brutal-input"
+                  placeholder="username@upi"
+                  value={upiId}
+                  onChange={(e) => setUpiId(e.target.value)}
+                />
+              </>
+            )}
             <button type="submit" className="brutal-btn primary-cta" disabled={loading}>
               {loading
                 ? (mode === 'signup' ? 'SIGNING UP...' : 'LOGGING IN...')

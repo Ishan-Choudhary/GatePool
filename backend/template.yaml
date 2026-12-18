@@ -17,7 +17,7 @@ Globals:
         USERS_TABLE: !Ref UsersTable
         POOLS_TABLE: !Ref ActivePoolsTable
         UPLOADS_BUCKET: !Ref UploadsBucket
-        ALLOWED_DOMAINS: ".edu.in,.ac.in,@nmims.edu.in,@svkm.ac.in"
+        ALLOWED_DOMAINS: ".edu.in,.ac.in,@nmims.edu.in,@nmims.in,@svkm.ac.in"
 
 Resources:
   # ============================================================================
@@ -228,6 +228,28 @@ Resources:
             Path: /me/active-pool
             Method: GET
 
+  HubStatsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: handlers/
+      Handler: hub_stats.handler
+      Description: Return live active rider counts per transit hub from ActivePools.
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource:
+                - !GetAtt ActivePoolsTable.Arn
+                - !Sub "${ActivePoolsTable.Arn}/index/*"
+      Events:
+        HubStats:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GatePoolApi
+            Path: /hubs/stats
+            Method: GET
+
   VerifyIdFunction:
     Type: AWS::Serverless::Function
     Properties:
@@ -259,6 +281,8 @@ Resources:
             ApiId: !Ref GatePoolApi
             Path: /verify-id
             Method: POST
+            Auth:
+              Authorizer: NONE
 
   MatchFunction:
     Type: AWS::Serverless::Function
@@ -408,6 +432,31 @@ Resources:
             ApiId: !Ref GatePoolApi
             Path: /pool/{id}/chat
             Method: POST
+
+  AuthIdUploadUrlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: handlers/
+      Handler: auth_id_upload_url.handler
+      Description: Generate unauthenticated S3 presigned PUT URLs for College ID verification uploads.
+      Environment:
+        Variables:
+          UPLOADS_BUCKET: !Ref UploadsBucket
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: !Sub "${UploadsBucket.Arn}/id-verifications/*"
+      Events:
+        AuthIdUploadUrl:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GatePoolApi
+            Path: /auth/id-upload-url
+            Method: POST
+            Auth:
+              Authorizer: NONE
 
   UploadUrlFunction:
     Type: AWS::Serverless::Function
