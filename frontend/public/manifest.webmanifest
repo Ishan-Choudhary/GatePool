@@ -1,0 +1,30 @@
+{
+  "id": "/",
+  "name": "GatePool — MPSTME Student Ride Pooling",
+  "short_name": "GatePool",
+  "description": "3-rider campus-to-metro micro-pooling from MPSTME Main Gate to Gundavali, DN Nagar, and Andheri.",
+  "lang": "en-IN",
+  "dir": "ltr",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#E5E4DF",
+  "theme_color": "#F59E0B",
+  "categories": ["travel", "navigation"],
+  "prefer_related_applications": false,
+  "icons": [
+    {
+      "src": "/icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}

@@ -2,9 +2,9 @@ import React, { useState, useEffect } from 'react';
 import { apiCall } from '../api';
 
 const HUBS = [
-  { id: 'GUNDAVALI_METRO', name: 'GUNDAVALI METRO', line: 'LINE 7', distanceKm: 1.8, price: '₹32', solo: 'vs ₹96 solo' },
-  { id: 'DN_NAGAR_METRO', name: 'DN NAGAR METRO', line: 'LINE 1/2A', distanceKm: 3.2, price: '₹40', solo: 'vs ₹120 solo' },
-  { id: 'ANDHERI_STATION', name: 'ANDHERI STATION', line: 'WEST', distanceKm: 2.4, price: '₹35', solo: 'vs ₹105 solo' },
+  { id: 'GUNDAVALI_METRO', name: 'GUNDAVALI METRO', line: 'LINE 7', distanceKm: 1.8 },
+  { id: 'DN_NAGAR_METRO', name: 'DN NAGAR METRO', line: 'LINE 1/2A', distanceKm: 3.2 },
+  { id: 'ANDHERI_STATION', name: 'ANDHERI STATION', line: 'WEST', distanceKm: 2.4 },
 ];
 
 function formatCurrentTime() {
@@ -112,6 +112,9 @@ export default function Dispatch({ onJoinedPool }) {
         )}
 
         <div className="label">1. Select Transit Hub (3 Fixed Routes)</div>
+        <div style={{ fontSize: '10px', fontWeight: 600, color: '#525252', margin: '-2px 0 10px', lineHeight: 1.35 }}>
+          Final fare locks when your Captain uploads the booking screenshot.
+        </div>
         <div className="hub-list">
           {HUBS.map((h) => (
             <div
@@ -123,10 +126,31 @@ export default function Dispatch({ onJoinedPool }) {
                 <div className="hub-title">{h.name} <span className="line-tag">{h.line}</span></div>
                 <div className="hub-sub">{hubSub(h)}</div>
               </div>
-              <div>
-                <div className="hub-price mono">{h.price}</div>
-                <div className="hub-solo">{h.solo}</div>
-              </div>
+              {selectedHub === h.id && (
+                <span
+                  aria-hidden="true"
+                  style={{
+                    width: '18px',
+                    height: '18px',
+                    borderRadius: '50%',
+                    border: '2px solid #111111',
+                    background: '#F7F6F2',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexShrink: 0,
+                  }}
+                >
+                  <span
+                    style={{
+                      width: '8px',
+                      height: '8px',
+                      borderRadius: '50%',
+                      background: '#111111',
+                    }}
+                  />
+                </span>
+              )}
             </div>
           ))}
         </div>

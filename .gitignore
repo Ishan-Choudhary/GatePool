@@ -3,3 +3,5 @@ node_modules/
 .aws-sam/
 dist/
 __pycache__/
+frontend/dist/
+node_modules/

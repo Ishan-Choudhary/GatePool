@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="GatePool">
+  <rect width="512" height="512" rx="96" fill="#F59E0B"/>
+  <rect x="26" y="26" width="460" height="460" rx="72" fill="none" stroke="#111111" stroke-width="18"/>
+  <text x="256" y="300" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="900" font-size="196" fill="#111111">GP</text>
+  <rect x="122" y="346" width="268" height="58" rx="16" fill="#FACC15" stroke="#111111" stroke-width="12"/>
+  <text x="256" y="385" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="800" font-size="27" letter-spacing="3" fill="#111111">GATEPOOL</text>
+</svg>
