@@ -117,6 +117,8 @@ def _ensure_user(user_id: str, email: str) -> dict[str, Any]:
         "upi_id": "",
         "strikes": 0,
         "banned": False,
+        "consecutive_no_shows": 0,
+        "cooldown_until": 0,
         "active_pool_id": None,
         "created_at": now_ms,
     }
@@ -379,6 +381,17 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
 
     if user.get("banned"):
         return _response(403, {"error": "Account suspended due to repeated strikes."})
+
+    cooldown_until = int(user.get("cooldown_until") or 0)
+    if cooldown_until > int(time.time() * 1000):
+        return _response(
+            403,
+            {
+                "error": "Account cooling down after 4 consecutive no-shows. Please try again later.",
+                "consecutive_no_shows": int(user.get("consecutive_no_shows") or 0),
+                "cooldown_until": cooldown_until,
+            },
+        )
 
     if not (user.get("verified") or user.get("is_verified")):
         return _response(403, {"error": "Student verification required before joining a pool."})

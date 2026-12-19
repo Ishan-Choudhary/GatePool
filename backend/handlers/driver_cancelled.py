@@ -85,9 +85,13 @@ def _revert_pool_to_matched(pool: dict[str, Any], now_sec: int) -> dict[str, Any
                 "surge_required = :false_val, "
                 "surge_confirmed = :false_val, "
                 "surge_confirm_votes = :empty_list, "
+                "no_show_votes = :empty_list, "
+                "keep_waiting_votes = :empty_list, "
                 "captain_claimed_at = :null_val, "
                 "captain_timeout_at = :null_val, "
-                "#ttl = :new_ttl"
+                "expires_at = :null_val, "
+                "#ttl = :new_ttl "
+                "REMOVE verified_riders"
             ),
             ConditionExpression="attribute_exists(pool_id) AND #status = :claimed",
             ExpressionAttributeNames={
@@ -123,6 +127,10 @@ def _sweep_expired_captains() -> dict[str, Any]:
     while True:
         page = _pools_table.query(**query_kwargs)
         for pool in page.get("Items", []):
+            rider_ids = list(pool.get("rider_ids") or [])
+            verified_riders = set(pool.get("verified_riders") or [])
+            if any(rider_id not in verified_riders for rider_id in rider_ids):
+                continue
             timeout_at = pool.get("captain_timeout_at")
             if timeout_at is None or now_ms < int(timeout_at):
                 continue

@@ -80,26 +80,65 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         if user_id not in rider_ids:
             return _response(403, {"error": "You are not a member of this pool"})
 
-        if pool.get("status") != "PARTIAL_OPEN":
+        current_status = pool.get("status")
+        if current_status not in {"PARTIAL_OPEN", "CAPTAIN_CLAIMED"}:
             return _response(
                 409,
-                {"error": "Keep Waiting is only applicable in PARTIAL_OPEN pools"},
+                {"error": "Keep Waiting is only applicable in PARTIAL_OPEN or CAPTAIN_CLAIMED pools"},
             )
 
         votes = list(pool.get("keep_waiting_votes") or [])
-        if user_id in votes:
-            return _response(200, {"pool": pool, "timer_reset": False})
-
-        new_votes = votes + [user_id]
-        mutual_reset = len(rider_ids) >= 2 and all(rid in new_votes for rid in rider_ids)
+        existing_no_show_votes = list(pool.get("no_show_votes") or [])
+        filtered_no_show_votes = [
+            vote
+            for vote in existing_no_show_votes
+            if not (
+                isinstance(vote, dict)
+                and str(vote.get("voter_id") or "").strip() == user_id
+            )
+        ]
         now_ms = int(time.time() * 1000)
         now_sec = int(time.time())
 
-        if mutual_reset:
+        if current_status == "CAPTAIN_CLAIMED":
+            verified_riders = set(pool.get("verified_riders") or [])
+            if user_id not in verified_riders and user_id != pool.get("captain_id"):
+                return _response(
+                    403,
+                    {"error": "Only verified riders or the Captain can extend the meetup timer."},
+                )
+            eligible_voters = [
+                rider_id
+                for rider_id in rider_ids
+                if rider_id in verified_riders or rider_id == pool.get("captain_id")
+            ]
+        else:
+            eligible_voters = rider_ids
+
+        if user_id in votes:
+            return _response(
+                200,
+                {
+                    "pool": pool,
+                    "timer_reset": False,
+                    "votes_received": len(votes),
+                    "votes_needed": len(eligible_voters),
+                },
+            )
+
+        new_votes = votes + [user_id]
+        timer_reset = bool(eligible_voters) and all(
+            rider_id in new_votes for rider_id in eligible_voters
+        )
+
+        if timer_reset:
             stored_votes: list[str] = []
-            new_expires_at = now_ms + FIVE_MINUTES_MS
+            stored_no_show_votes: list[dict[str, str]] = []
+            base_ms = max(now_ms, int(pool.get("expires_at") or now_ms))
+            new_expires_at = base_ms + FIVE_MINUTES_MS
         else:
             stored_votes = new_votes
+            stored_no_show_votes = filtered_no_show_votes
             new_expires_at = pool.get("expires_at")
 
         try:
@@ -107,12 +146,17 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 Key={"pool_id": pool_id},
                 UpdateExpression=(
                     "SET keep_waiting_votes = :votes, "
+                    "no_show_votes = :no_show_votes, "
                     "expires_at = :expires_at, "
+                    "captain_timeout_at = :expires_at, "
                     "#ttl = :new_ttl"
                 ),
                 ConditionExpression=(
                     "attribute_exists(pool_id) AND #status = :expected_status "
-                    "AND size(keep_waiting_votes) = :expected_vote_len "
+                    "AND (attribute_not_exists(keep_waiting_votes) OR "
+                    "size(keep_waiting_votes) = :expected_vote_len) "
+                    "AND (attribute_not_exists(no_show_votes) OR "
+                    "size(no_show_votes) = :expected_no_show_len) "
                     "AND size(riders) = :expected_rider_len"
                 ),
                 ExpressionAttributeNames={
@@ -121,10 +165,12 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 },
                 ExpressionAttributeValues={
                     ":votes": stored_votes,
+                    ":no_show_votes": stored_no_show_votes,
                     ":expires_at": new_expires_at,
                     ":new_ttl": now_sec + POOL_TTL_SECONDS,
-                    ":expected_status": "PARTIAL_OPEN",
+                    ":expected_status": current_status,
                     ":expected_vote_len": len(votes),
+                    ":expected_no_show_len": len(existing_no_show_votes),
                     ":expected_rider_len": len(rider_ids),
                 },
                 ReturnValues="ALL_NEW",
@@ -133,7 +179,11 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 200,
                 {
                     "pool": resp["Attributes"],
-                    "timer_reset": mutual_reset,
+                    "timer_reset": timer_reset,
+                    "votes_received": (
+                        len(eligible_voters) if timer_reset else len(stored_votes)
+                    ),
+                    "votes_needed": len(eligible_voters),
                 },
             )
         except ClientError as exc:

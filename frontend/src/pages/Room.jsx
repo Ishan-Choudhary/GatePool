@@ -65,6 +65,9 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
   const [copiedUpi, setCopiedUpi] = useState(false);
   const [strikeFeedback, setStrikeFeedback] = useState('');
   const [confirmDispute, setConfirmDispute] = useState(false);
+  const [fitPhotoUploading, setFitPhotoUploading] = useState(false);
+  const [fitPhotoFeedback, setFitPhotoFeedback] = useState('');
+  const [expandedFitPhoto, setExpandedFitPhoto] = useState(null);
 
   const chatListRef = useRef(null);
 
@@ -80,7 +83,7 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
     }
   }, [initialPool, pool?.pool_id]);
 
-  // Poll GET /pool/{id} every 2.5s with clean teardown on unmount
+  // Poll GET /pool/{id} every 5s, paused while the tab is hidden
   useEffect(() => {
     const poolId = pool?.pool_id;
     if (!poolId) return undefined;
@@ -88,6 +91,7 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
     let cancelled = false;
 
     async function fetchPool() {
+      if (cancelled || document.hidden) return;
       try {
         const res = await apiCall(`/pool/${poolId}`);
         if (cancelled) return;
@@ -119,10 +123,17 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
     }
 
     fetchPool();
-    const pollTimer = setInterval(fetchPool, 2500);
+    const pollTimer = setInterval(fetchPool, 5000);
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        fetchPool();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
       cancelled = true;
       clearInterval(pollTimer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [pool?.pool_id, currentUserId, onExitedPool, onPoolUpdated]);
 
@@ -131,6 +142,15 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
     const tick = setInterval(() => setNowMs(Date.now()), 500);
     return () => clearInterval(tick);
   }, []);
+
+  useEffect(() => {
+    if (!expandedFitPhoto) return undefined;
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') setExpandedFitPhoto(null);
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [expandedFitPhoto]);
 
   // Auto-scroll ephemeral chat when new messages arrive
   useEffect(() => {
@@ -153,9 +173,11 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
       ? Math.max(0, Number(pool.expires_at) - serverNow)
       : null;
   const isPartialExpired = status === 'PARTIAL_OPEN' && remainingMs === 0;
+  const captainDeadline =
+    status === 'CAPTAIN_CLAIMED' ? (pool.expires_at ?? pool.captain_timeout_at) : null;
   const captainTimeoutMs =
-    status === 'CAPTAIN_CLAIMED' && pool.captain_timeout_at
-      ? Math.max(0, Number(pool.captain_timeout_at) - serverNow)
+    status === 'CAPTAIN_CLAIMED' && captainDeadline != null
+      ? Math.max(0, Number(captainDeadline) - serverNow)
       : null;
   const isCaptainTimedOut = status === 'CAPTAIN_CLAIMED' && captainTimeoutMs === 0;
 
@@ -163,6 +185,20 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
   const captainRider = riders.find((r) => r.user_id === pool.captain_id) || null;
   const meRider = riders.find((r) => r.user_id === currentUserId) || null;
   const coRiders = riders.filter((r) => r.user_id !== pool.captain_id);
+  const riderIds = Array.isArray(pool.rider_ids) && pool.rider_ids.length
+    ? pool.rider_ids
+    : riders.map((r) => r.user_id);
+  const verifiedRiders = Array.isArray(pool.verified_riders) ? pool.verified_riders : [];
+  const verifiedRiderSet = new Set(verifiedRiders);
+  const totalRiders = riderIds.length;
+  const verifiedCount = riderIds.filter((id) => verifiedRiderSet.has(id)).length;
+  const hasVerifiedMeetup = Boolean(currentUserId && verifiedRiderSet.has(currentUserId));
+  const isVerifiedOrCaptain = Boolean(
+    currentUserId && (verifiedRiderSet.has(currentUserId) || pool.captain_id === currentUserId)
+  );
+  const remainingMeetupRiders = Math.max(0, totalRiders - verifiedCount);
+  const isCaptainMeetupExpired =
+    status === 'CAPTAIN_CLAIMED' && isCaptainTimedOut && verifiedCount < totalRiders;
   const captainName = formatRiderName(captainRider, currentUserId);
   const captainUpiId = captainRider?.upi_id || '';
   const perRiderFare =
@@ -175,8 +211,37 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
 
   const departTwoVotes = pool.depart_two_votes || [];
   const keepWaitingVotes = pool.keep_waiting_votes || [];
+  const noShowVotes = Array.isArray(pool.no_show_votes) ? pool.no_show_votes : [];
   const surgeConfirmVotes = pool.surge_confirm_votes || [];
   const reportedUsers = pool.reported_users || [];
+  const unverifiedOthers = riders.filter(
+    (rider) => rider.user_id !== currentUserId && !verifiedRiderSet.has(rider.user_id)
+  );
+  const keepWaitingEligibleIds =
+    status === 'CAPTAIN_CLAIMED'
+      ? riderIds.filter((id) => verifiedRiderSet.has(id) || id === pool.captain_id)
+      : riderIds;
+  const keepWaitingNeeded = Math.max(1, keepWaitingEligibleIds.length);
+  const noShowVotesFor = (targetUserId) =>
+    noShowVotes.filter((vote) => vote && vote.target_user_id === targetUserId);
+  const noShowVotesNeededFor = (targetUserId) => {
+    const eligible =
+      status === 'CAPTAIN_CLAIMED'
+        ? riderIds.filter(
+            (id) =>
+              id !== targetUserId &&
+              (verifiedRiderSet.has(id) || id === pool.captain_id)
+          )
+        : riderIds.filter((id) => id !== targetUserId);
+    return Math.max(1, eligible.length);
+  };
+  const hasVotedNoShowFor = (targetUserId) =>
+    noShowVotes.some(
+      (vote) =>
+        vote &&
+        vote.voter_id === currentUserId &&
+        vote.target_user_id === targetUserId
+    );
   const hasVotedDepartTwo = departTwoVotes.includes(currentUserId);
   const hasVotedKeepWaiting = keepWaitingVotes.includes(currentUserId);
   const hasConfirmedSurge = surgeConfirmVotes.includes(currentUserId);
@@ -232,6 +297,81 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
       setError(err.message || 'Could not extend wait timer');
     } finally {
       setIsSubmitting(false);
+    }
+  };
+
+  const handleNoShow = async (targetUserId) => {
+    if (!targetUserId) return;
+    setError('');
+    setIsSubmitting(true);
+    try {
+      const res = await apiCall('/no-show', {
+        method: 'POST',
+        body: JSON.stringify({
+          pool_id: pool.pool_id,
+          target_user_id: targetUserId,
+        }),
+      });
+      if (res.pool) {
+        setPool(res.pool);
+        onPoolUpdated?.(res.pool);
+      }
+    } catch (err) {
+      setError(err.message || 'Could not mark rider as no-show');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleFitPhotoSelected = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const allowedTypes = ['image/jpeg', 'image/jpg', 'image/png'];
+    if (!allowedTypes.includes(file.type)) {
+      setError('Unsupported file format. Please upload a JPG or PNG fit-check photo.');
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setError('Fit photo exceeds 5 MB limit. Please upload a smaller image.');
+      return;
+    }
+
+    setError('');
+    setFitPhotoFeedback('');
+    setFitPhotoUploading(true);
+    try {
+      const presign = await apiCall('/upload-url', {
+        method: 'POST',
+        body: JSON.stringify({
+          purpose: 'fit_photo',
+          pool_id: pool.pool_id,
+          content_type: file.type,
+          file_size: file.size,
+        }),
+      });
+      const putRes = await fetch(presign.upload_url, {
+        method: 'PUT',
+        headers: { 'Content-Type': file.type },
+        body: file,
+      });
+      if (!putRes.ok) {
+        throw new Error(`S3 upload failed (${putRes.status}). Please retry.`);
+      }
+      setPool((prev) => ({
+        ...prev,
+        riders: (prev?.riders || []).map((rider) =>
+          rider.user_id === currentUserId
+            ? { ...rider, fit_photo_s3_key: presign.s3_key, fit_photo_url: presign.fit_photo_url }
+            : rider
+        ),
+      }));
+      setFitPhotoFeedback('Fit-check photo uploaded. Co-riders can now see your outfit.');
+    } catch (err) {
+      setError(err.message || 'Could not upload fit-check photo');
+    } finally {
+      setFitPhotoUploading(false);
     }
   };
 
@@ -475,6 +615,200 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
     </div>
   );
 
+  const renderMeetupProgress = () => (
+    <div style={{ marginBottom: '12px' }}>
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          marginBottom: '6px',
+        }}
+      >
+        <span className="label" style={{ marginBottom: 0 }}>Meetup Check-In</span>
+        <span
+          className="mono"
+          style={{
+            fontSize: '11px',
+            fontWeight: 800,
+            color: verifiedCount === totalRiders ? '#15803D' : '#92400E',
+          }}
+        >
+          {verifiedCount}/{totalRiders} VERIFIED
+        </span>
+      </div>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+        {riders.map((rider) => {
+          const done = verifiedRiderSet.has(rider.user_id);
+          return (
+            <span
+              key={rider.user_id}
+              style={{
+                background: done ? '#DCFCE7' : '#F7F6F2',
+                border: `1.5px solid ${done ? '#15803D' : '#111111'}`,
+                borderRadius: '999px',
+                padding: '4px 8px',
+                fontSize: '10px',
+                fontWeight: 800,
+                color: done ? '#15803D' : '#525252',
+              }}
+            >
+              {done ? '✓' : '⧗'} {formatRiderName(rider, currentUserId)}
+            </span>
+          );
+        })}
+      </div>
+    </div>
+  );
+
+  const renderFitCheck = (canUpload) => (
+    <div className="brutal-card" style={{ padding: '12px', marginBottom: '12px' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+        <div className="label" style={{ marginBottom: 0 }}>Optional Fit Check</div>
+        <span className="mono" style={{ fontSize: '10px', fontWeight: 800, color: '#525252' }}>
+          VISIBLE TO THIS ROOM ONLY
+        </span>
+      </div>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+        {riders.map((rider) => (
+          <div
+            key={rider.user_id}
+            style={{
+              width: '84px',
+              border: '1.5px solid #111111',
+              borderRadius: '8px',
+              padding: '5px',
+              background: '#F7F6F2',
+              textAlign: 'center',
+            }}
+          >
+            {rider.fit_photo_url ? (
+              <button
+                type="button"
+                onClick={() =>
+                  setExpandedFitPhoto({
+                    url: rider.fit_photo_url,
+                    name: formatRiderName(rider, currentUserId),
+                  })
+                }
+                aria-label={`Enlarge ${formatRiderName(rider, currentUserId)} fit check photo`}
+                style={{
+                  display: 'block',
+                  width: '100%',
+                  padding: 0,
+                  border: 'none',
+                  background: 'transparent',
+                  cursor: 'zoom-in',
+                  marginBottom: '4px',
+                }}
+              >
+                <img
+                  src={rider.fit_photo_url}
+                  alt={`${formatRiderName(rider, currentUserId)} fit check`}
+                  style={{
+                    width: '100%',
+                    height: '68px',
+                    objectFit: 'cover',
+                    borderRadius: '5px',
+                    display: 'block',
+                  }}
+                  onError={(e) => {
+                    e.currentTarget.parentElement.style.display = 'none';
+                  }}
+                />
+              </button>
+            ) : (
+              <div
+                style={{
+                  width: '100%',
+                  height: '68px',
+                  borderRadius: '5px',
+                  background: '#FFFFFF',
+                  border: '1px dashed #A3A3A3',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  fontSize: '9px',
+                  fontWeight: 700,
+                  color: '#737373',
+                  marginBottom: '4px',
+                }}
+              >
+                NO PHOTO
+              </div>
+            )}
+            <div style={{ fontSize: '9px', fontWeight: 800, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {formatRiderName(rider, currentUserId)}
+            </div>
+          </div>
+        ))}
+      </div>
+      {canUpload && (
+        <>
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: '1fr 1fr',
+              gap: '8px',
+              marginTop: '8px',
+            }}
+          >
+            <label
+              className="brutal-btn"
+              style={{
+                display: 'block',
+                textAlign: 'center',
+                background: '#FFFFFF',
+                color: '#111111',
+                padding: '8px',
+                fontSize: '11px',
+                cursor: fitPhotoUploading ? 'not-allowed' : 'pointer',
+                opacity: fitPhotoUploading ? 0.6 : 1,
+              }}
+            >
+              {fitPhotoUploading ? 'UPLOADING...' : 'GALLERY UPLOAD'}
+              <input
+                type="file"
+                accept="image/jpeg,image/png"
+                disabled={fitPhotoUploading}
+                onChange={handleFitPhotoSelected}
+                style={{ display: 'none' }}
+              />
+            </label>
+            <label
+              className="brutal-btn"
+              style={{
+                display: 'block',
+                textAlign: 'center',
+                background: '#FFFFFF',
+                color: '#111111',
+                padding: '8px',
+                fontSize: '11px',
+                cursor: fitPhotoUploading ? 'not-allowed' : 'pointer',
+                opacity: fitPhotoUploading ? 0.6 : 1,
+              }}
+            >
+              {fitPhotoUploading ? 'UPLOADING...' : 'TAKE PHOTO ON SPOT'}
+              <input
+                type="file"
+                accept="image/jpeg,image/png"
+                capture="environment"
+                disabled={fitPhotoUploading}
+                onChange={handleFitPhotoSelected}
+                style={{ display: 'none' }}
+              />
+            </label>
+          </div>
+          {fitPhotoFeedback && (
+            <div style={{ marginTop: '6px', fontSize: '11px', fontWeight: 700, color: '#15803D' }}>
+              {fitPhotoFeedback}
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+
   const renderEphemeralChat = () => {
     const messages = pool.messages || [];
     return (
@@ -641,7 +975,7 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
                   ⏰ 5:00 Search Timer Expired
                 </div>
                 <p style={{ fontSize: '12px', color: '#404040', marginBottom: '10px', lineHeight: 1.4 }}>
-                  Keep this exact room &amp; chat alive for +5 minutes (both riders must tap), or lock a 2-rider 50/50 split now.
+                  Keep this exact room &amp; chat alive for +5 minutes (both riders must tap), lock a 2-rider 50/50 split now, or vote to mark a rider who has not shown up as a no-show (both riders must agree).
                 </p>
                 <div style={{ display: 'flex', gap: '8px' }}>
                   <button
@@ -657,7 +991,7 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
                     }}
                   >
                     {hasVotedKeepWaiting
-                      ? `KEEP WAITING (${keepWaitingVotes.length}/2)`
+                      ? `KEEP WAITING (${keepWaitingVotes.length}/${keepWaitingNeeded})`
                       : 'KEEP WAITING (+5M)'}
                   </button>
                   <button
@@ -677,6 +1011,38 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
                       : 'DEPART WITH 2'}
                   </button>
                 </div>
+                {unverifiedOthers.length > 0 && (
+                  <div style={{ marginTop: '10px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    {unverifiedOthers.map((rider) => {
+                      const votedForThisTarget = hasVotedNoShowFor(rider.user_id);
+                      const targetVotes = noShowVotesFor(rider.user_id);
+                      const targetVotesNeeded = noShowVotesNeededFor(rider.user_id);
+                      return (
+                        <button
+                          key={rider.user_id}
+                          type="button"
+                          className="brutal-btn"
+                          disabled={isSubmitting || votedForThisTarget}
+                          onClick={() => handleNoShow(rider.user_id)}
+                          style={{
+                            width: '100%',
+                            background: '#FEE2E2',
+                            color: '#991B1B',
+                            borderColor: '#DC2626',
+                            padding: '8px',
+                            fontSize: '11px',
+                          }}
+                        >
+                          {votedForThisTarget
+                            ? `NO-SHOW VOTE (${targetVotes.length}/${targetVotesNeeded})`
+                            : targetVotes.length > 0
+                              ? `MARK ${formatRiderName(rider, currentUserId)} NO-SHOW (${targetVotes.length}/${targetVotesNeeded} VOTES)`
+                              : `MARK ${formatRiderName(rider, currentUserId)} NO-SHOW & DEPART WITH 2`}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
 
@@ -710,6 +1076,8 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
             <div className="swarm-banner">
               ⚡ <b>Multi-App Swarm:</b> All {riders.length} riders ping Rapido, Ola &amp; Uber simultaneously!
             </div>
+
+            {renderFitCheck(true)}
 
             {renderEphemeralChat()}
 
@@ -835,20 +1203,158 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
               </div>
             )}
 
+            {isCaptainMeetupExpired && (
+              <div
+                className="brutal-card"
+                style={{ background: '#FFFBEB', padding: '12px', marginBottom: '12px' }}
+              >
+                <div style={{ fontWeight: 800, fontSize: '13px', marginBottom: '4px' }}>
+                  ⏰ Meetup Timer Expired
+                </div>
+                {isVerifiedOrCaptain ? (
+                  <>
+                    <p style={{ fontSize: '12px', color: '#404040', marginBottom: '10px', lineHeight: 1.4 }}>
+                      {remainingMeetupRiders} rider{remainingMeetupRiders === 1 ? '' : 's'} still unverified. Keep this room alive for +5 minutes or vote to mark an unverified rider as a no-show (all verified riders must agree).
+                    </p>
+                    <button
+                      type="button"
+                      className="brutal-btn"
+                      disabled={isSubmitting || hasVotedKeepWaiting}
+                      onClick={handleKeepWaiting}
+                      style={{
+                        width: '100%',
+                        background: '#F59E0B',
+                        color: '#111111',
+                        padding: '9px',
+                        fontSize: '12px',
+                      }}
+                    >
+                      {hasVotedKeepWaiting
+                        ? `KEEP WAITING (${keepWaitingVotes.length}/${keepWaitingNeeded})`
+                        : 'KEEP WAITING (+5M)'}
+                    </button>
+                    {unverifiedOthers.length > 0 && (
+                      <div style={{ marginTop: '10px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                        {unverifiedOthers.map((rider) => {
+                          const votedForThisTarget = hasVotedNoShowFor(rider.user_id);
+                          const targetVotes = noShowVotesFor(rider.user_id);
+                          const targetVotesNeeded = noShowVotesNeededFor(rider.user_id);
+                          return (
+                            <button
+                              key={rider.user_id}
+                              type="button"
+                              className="brutal-btn"
+                              disabled={isSubmitting || votedForThisTarget}
+                              onClick={() => handleNoShow(rider.user_id)}
+                              style={{
+                                width: '100%',
+                                background: '#FEE2E2',
+                                color: '#991B1B',
+                                borderColor: '#DC2626',
+                                padding: '8px',
+                                fontSize: '11px',
+                              }}
+                            >
+                              {votedForThisTarget
+                                ? `NO-SHOW VOTE (${targetVotes.length}/${targetVotesNeeded})`
+                                : targetVotes.length > 0
+                                  ? `MARK ${formatRiderName(rider, currentUserId)} NO-SHOW (${targetVotes.length}/${targetVotesNeeded} VOTES)`
+                                  : `MARK ${formatRiderName(rider, currentUserId)} NO-SHOW & DEPART WITH 2`}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                  ) : (
+                    <div
+                      style={{
+                        background: '#FEE2E2',
+                        border: '1.5px solid #DC2626',
+                        borderRadius: '8px',
+                        padding: '9px 10px',
+                        color: '#991B1B',
+                        fontSize: '12px',
+                        fontWeight: 700,
+                        lineHeight: 1.4,
+                      }}
+                    >
+                      ⚠️ Meetup timer expired. Enter the 4-digit Meetup Code immediately or use Leave Room (0 Strikes) below so you aren&apos;t removed as a no-show.
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    className="brutal-btn"
+                    disabled={isSubmitting}
+                    onClick={handleLeaveRoom}
+                    style={{
+                      width: '100%',
+                      marginTop: '10px',
+                      background: '#FFFFFF',
+                      color: '#DC2626',
+                      borderColor: '#DC2626',
+                      padding: '9px',
+                      fontSize: '12px',
+                      fontWeight: 800,
+                    }}
+                  >
+                    {isSubmitting ? 'LEAVING...' : 'Leave Room (0 Strikes)'}
+                  </button>
+                </div>
+              )}
+
             <div className="brutal-card lock-box" style={{ marginBottom: '12px' }}>
-              <div style={{ fontWeight: 800, fontSize: '14px', marginBottom: '6px' }}>
+              <div style={{ fontWeight: 800, fontSize: '14px', marginBottom: '10px' }}>
                 🔒 MEET AT GATE TO UNLOCK PAYMENT
               </div>
+
+              {renderMeetupProgress()}
 
               {isCaptain ? (
                 <div>
                   <p style={{ fontSize: '12px', color: '#404040', lineHeight: 1.4, marginBottom: '10px' }}>
-                    Payment stays locked until a co-rider enters your 4-digit Meetup Code at <b>{landmark}</b>:
+                    Payment stays locked until all {totalRiders} riders check in at <b>{landmark}</b>. Share this code — you are auto-counted once a co-rider verifies:
                   </p>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                     <span className="label" style={{ marginBottom: 0 }}>Share Meetup Code</span>
                     <span className="code-box mono">{pool.meetup_code || '----'}</span>
                   </div>
+                  {hasVerifiedMeetup && (
+                    <div
+                      style={{
+                        marginTop: '10px',
+                        background: '#DCFCE7',
+                        border: '1.5px solid #15803D',
+                        borderRadius: '8px',
+                        padding: '9px 10px',
+                        color: '#15803D',
+                        fontSize: '12px',
+                        fontWeight: 800,
+                      }}
+                    >
+                      {remainingMeetupRiders > 0
+                        ? `✓ YOU'RE CHECKED IN — WAITING FOR ${remainingMeetupRiders} CO-RIDER${remainingMeetupRiders === 1 ? '' : 'S'}`
+                        : '✓ ALL RIDERS CHECKED IN — FINALIZING ROOM...'}
+                    </div>
+                  )}
+                </div>
+              ) : hasVerifiedMeetup ? (
+                <div
+                  style={{
+                    background: '#DCFCE7',
+                    border: '1.5px solid #15803D',
+                    borderRadius: '8px',
+                    padding: '10px',
+                  }}
+                >
+                  <div style={{ color: '#15803D', fontSize: '13px', fontWeight: 800, marginBottom: '4px' }}>
+                    ✓ YOU&apos;RE CHECKED IN
+                  </div>
+                  <p style={{ fontSize: '12px', color: '#166534', fontWeight: 600, lineHeight: 1.4, margin: 0 }}>
+                    {remainingMeetupRiders > 0
+                      ? `Waiting for ${remainingMeetupRiders} more rider${remainingMeetupRiders === 1 ? '' : 's'} to enter the 4-digit Meetup Code at ${landmark}. Payment unlocks only when everyone is verified.`
+                      : 'All riders are checked in — finalizing the room...'}
+                  </p>
                 </div>
               ) : (
                 <form onSubmit={handleVerifyMeetup}>
@@ -877,6 +1383,8 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
               )}
             </div>
 
+            {renderFitCheck(true)}
+
             {renderEphemeralChat()}
           </>
         )}
@@ -898,6 +1406,8 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
                   : `Complete your ₹${perRiderFare} transfer and show the green tick before boarding.`}
               </p>
             </div>
+
+            {renderFitCheck(false)}
 
             {strikeFeedback && (
               <div
@@ -1120,7 +1630,7 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
                               borderRadius: '8px',
                             }}
                           >
-                            {isReported ? '✓ REPORTED' : 'REPORT NO-SHOW'}
+                            {isReported ? '✓ FLAGGED' : 'FLAG UNPAID SHARE'}
                           </button>
                         )}
                       </div>
@@ -1280,6 +1790,27 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
                 </button>
               </div>
             )}
+
+            {isCaptainTimedOut && !isCaptainMeetupExpired && (
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={handleLeaveRoom}
+                style={{
+                  marginTop: '10px',
+                  width: '100%',
+                  background: 'none',
+                  border: 'none',
+                  color: '#DC2626',
+                  fontWeight: 800,
+                  fontSize: '12px',
+                  textDecoration: 'underline',
+                  cursor: isSubmitting ? 'not-allowed' : 'pointer',
+                }}
+              >
+                {isSubmitting ? 'LEAVING...' : 'Leave Room (0 Strikes)'}
+              </button>
+            )}
           </div>
         )}
 
@@ -1344,6 +1875,71 @@ export default function Room({ initialPool, user, onPoolUpdated, onExitedPool })
           </div>
         )}
       </div>
+
+      {expandedFitPhoto && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`${expandedFitPhoto.name} fit check photo`}
+          onClick={() => setExpandedFitPhoto(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 1000,
+            background: 'rgba(0, 0, 0, 0.85)',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '16px',
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: 'min(94vw, 640px)',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              marginBottom: '10px',
+              gap: '10px',
+            }}
+          >
+            <span style={{ color: '#FFFFFF', fontSize: '13px', fontWeight: 800 }}>
+              {expandedFitPhoto.name} · Fit Check
+            </span>
+            <button
+              type="button"
+              className="brutal-btn"
+              onClick={() => setExpandedFitPhoto(null)}
+              style={{
+                background: '#F59E0B',
+                color: '#111111',
+                padding: '6px 12px',
+                fontSize: '11px',
+              }}
+            >
+              SHRINK PHOTO
+            </button>
+          </div>
+          <img
+            src={expandedFitPhoto.url}
+            alt={`${expandedFitPhoto.name} fit check enlarged`}
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              maxWidth: '94vw',
+              maxHeight: '80vh',
+              width: 'auto',
+              height: 'auto',
+              objectFit: 'contain',
+              borderRadius: '10px',
+              border: '2px solid #FFFFFF',
+              background: '#111111',
+              display: 'block',
+            }}
+          />
+        </div>
+      )}
     </main>
   );
 }

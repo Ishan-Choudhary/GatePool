@@ -11,6 +11,8 @@ from typing import Any
 import boto3
 from botocore.exceptions import ClientError
 
+import fit_photos
+
 USERS_TABLE = os.environ["USERS_TABLE"]
 POOLS_TABLE = os.environ["POOLS_TABLE"]
 POOL_TTL_SECONDS = 3600
@@ -174,6 +176,12 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 UpdateExpression="SET active_pool_id = :null_val",
                 ExpressionAttributeValues={":null_val": None},
             )
+        if new_status == "SETTLED":
+            rider_ids = [
+                rider.get("user_id") if isinstance(rider, dict) else rider
+                for rider in updated_riders
+            ]
+            fit_photos.delete_pool_photos(pool_id, rider_ids)
 
         per_rider_fare = pool.get("per_rider_fare") or pool.get("locked_fare") or 0
         return _response(

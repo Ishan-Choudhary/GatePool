@@ -33,32 +33,11 @@ ALLOWED_CONTENT_TYPES = {
     "image/png": "png",
 }
 
-STRONG_KEYWORDS = (
-    "nmims",
-    "svkm",
-    "mpstme",
-    "university",
-    "college",
-    "institute",
-    "student",
-)
-
-SUPPORTING_KEYWORDS = (
-    "technology",
-    "engineering",
-    "identity",
-    "id card",
-    "campus",
-    "roll no",
-    "sap id",
-    "sapid",
-    "b.tech",
-    "btech",
-    "academic",
-    "department",
-    "faculty",
-    "library",
-)
+CAMPUS_IDENTIFIERS = ("MUKESH PATEL", "MPSTME", "NMIMS", "SVKM")
+STUDENT_MARKERS = ("B. TECH", "B.TECH", "M.TECH", "MBA", "STUDENT")
+MIN_VALID_YEAR = 2026
+YEAR_PATTERN = re.compile(r"\b(20\d{2})\b")
+ROLL_NUMBER_PATTERN = re.compile(r"\b\d{9,11}\b")
 
 _dynamodb = boto3.resource("dynamodb")
 _users_table = _dynamodb.Table(USERS_TABLE)
@@ -154,6 +133,7 @@ def _upsert_user_fields(
     email: str,
     body: dict[str, Any],
     mark_verified: bool = False,
+    verification_method: str | None = None,
 ) -> dict[str, Any]:
     now_ms = int(time.time() * 1000)
     existing = _users_table.get_item(Key={"user_id": user_id}).get("Item")
@@ -188,9 +168,13 @@ def _upsert_user_fields(
             "upi_id": upi_id or "",
             "strikes": 0,
             "banned": False,
+            "consecutive_no_shows": 0,
+            "cooldown_until": 0,
             "active_pool_id": None,
             "created_at": now_ms,
         }
+        if verification_method:
+            item["verification_method"] = verification_method
         _users_table.put_item(Item=item)
         return item
 
@@ -199,11 +183,17 @@ def _upsert_user_fields(
     )
     updates: list[str] = []
     values: dict[str, Any] = {}
-    if final_verified and not (
+    if mark_verified:
+        updates.append("verified = :verified, is_verified = :verified")
+        values[":verified"] = True
+    elif final_verified and not (
         existing.get("verified") and existing.get("is_verified")
     ):
         updates.append("verified = :verified, is_verified = :verified")
         values[":verified"] = True
+    if verification_method:
+        updates.append("verification_method = :verification_method")
+        values[":verification_method"] = verification_method
     if gender is not None and not existing.get("gender"):
         updates.append("gender = :gender")
         values[":gender"] = gender
@@ -229,19 +219,23 @@ def _upsert_user_fields(
     return resp["Attributes"]
 
 
-def _extract_id_keywords(text: str) -> list[str]:
-    normalized = re.sub(r"\s+", " ", text.lower())
-    matched: list[str] = []
-    for kw in STRONG_KEYWORDS + SUPPORTING_KEYWORDS:
-        if kw in normalized and kw not in matched:
-            matched.append(kw)
-    return matched
+def _normalize_ocr_text(text: str) -> str:
+    return re.sub(r"\s+", " ", text.upper()).strip()
 
 
-def _is_valid_college_id(matched: list[str]) -> bool:
-    if any(kw in STRONG_KEYWORDS for kw in matched):
-        return True
-    return len(matched) >= 2
+def _has_campus_identifier(text: str) -> bool:
+    return any(identifier in text for identifier in CAMPUS_IDENTIFIERS)
+
+
+def _extract_end_year(text: str) -> int | None:
+    years = [int(match) for match in YEAR_PATTERN.findall(text)]
+    return max(years) if years else None
+
+
+def _has_student_marker(text: str) -> bool:
+    return any(marker in text for marker in STUDENT_MARKERS) or bool(
+        ROLL_NUMBER_PATTERN.search(text)
+    )
 
 
 def _claims_from_authorization_header(event: dict[str, Any]) -> dict[str, Any]:
@@ -294,7 +288,7 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         return _response(400, {"error": "Invalid JSON body"})
 
     action = (body.get("action") or "").strip().lower()
-    user_id = str(claims.get("sub") or body.get("user_id") or "").strip()
+    user_id = str(claims.get("sub") or "").strip()
     email = str(claims.get("email") or body.get("email") or "").strip().lower()
 
     if action == "presign":
@@ -310,6 +304,12 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         except ValueError as exc:
             return _response(400, {"error": str(exc)})
         return _response(200, {"user": user})
+
+    if not user_id:
+        return _response(
+            401,
+            {"verified": False, "error": "Please sign in first to verify your College ID."},
+        )
 
     s3_key = (body.get("s3_key") or "").strip()
     image_base64 = body.get("image_base64")
@@ -350,32 +350,53 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         for block in ocr_resp.get("Blocks", [])
         if block.get("BlockType") == "LINE"
     ]
-    full_text = " ".join(lines)
-    matched_keywords = _extract_id_keywords(full_text)
+    full_text = _normalize_ocr_text(" ".join(lines))
 
-    if not _is_valid_college_id(matched_keywords):
+    if not _has_campus_identifier(full_text):
         return _response(
-            422,
+            400,
             {
                 "verified": False,
                 "error": (
-                    "Could not verify College ID card — ensure student and college/university "
-                    "text is clearly visible and retry."
+                    "Only Mukesh Patel School of Technology Management & Engineering "
+                    "(MPSTME / NMIMS) student IDs are currently supported."
                 ),
             },
         )
 
-    if not user_id:
+    end_year = _extract_end_year(full_text)
+    if end_year is None or end_year < MIN_VALID_YEAR:
         return _response(
-            200,
+            400,
             {
-                "verified": True,
-                "matched_keywords": matched_keywords,
+                "verified": False,
+                "error": (
+                    "ID appears expired (valid through year is before 2026). "
+                    "Please upload a current student ID."
+                ),
+            },
+        )
+
+    if not _has_student_marker(full_text):
+        return _response(
+            400,
+            {
+                "verified": False,
+                "error": (
+                    "Could not confirm student status. Please upload a clear, flat photo "
+                    "of your ID card."
+                ),
             },
         )
 
     try:
-        user = _upsert_user_fields(user_id, email, body, mark_verified=True)
+        _upsert_user_fields(
+            user_id,
+            email,
+            body,
+            mark_verified=True,
+            verification_method="ID_OCR",
+        )
     except ValueError as exc:
         return _response(400, {"error": str(exc)})
 
@@ -383,7 +404,7 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         200,
         {
             "verified": True,
-            "matched_keywords": matched_keywords,
-            "user": user,
+            "college": "MPSTME (NMIMS)",
+            "valid_through": end_year,
         },
     )

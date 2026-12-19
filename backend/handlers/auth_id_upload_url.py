@@ -1,4 +1,4 @@
-"""Unauthenticated Lambda handler for POST /auth/id-upload-url (restricted to id-verifications/)."""
+"""Lambda handler for authenticated POST /auth/id-upload-url (restricted to id-verifications/)."""
 
 import base64
 import json

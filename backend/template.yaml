@@ -2,7 +2,7 @@ AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >
   GatePool — Winter Hacks 2026 Serverless Backend (ap-south-1, AWS Free Tier).
-  Cognito Auth + Pre-Signup domain trigger, DynamoDB Users & ActivePools (TTL),
+  Cognito Auth + Pre-Signup OTP trigger, DynamoDB Users & ActivePools (TTL),
   S3 ephemeral uploads bucket, and HTTP API Gateway with Python 3.12 Lambdas.
 
 Globals:
@@ -21,14 +21,14 @@ Globals:
 
 Resources:
   # ============================================================================
-  # 1. Cognito User Pool & Pre-Signup Domain Whitelist Trigger
+  # 1. Cognito User Pool & Pre-Signup OTP Trigger
   # ============================================================================
   AuthTriggerFunction:
     Type: AWS::Serverless::Function
     Properties:
       CodeUri: handlers/
       Handler: auth_trigger.handler
-      Description: Cognito Pre-Signup trigger enforcing institutional email domain whitelist.
+      Description: Cognito Pre-Signup trigger keeping OTP verification active for all emails.
 
   CognitoUserPool:
     Type: AWS::Cognito::UserPool
@@ -163,6 +163,10 @@ Resources:
           - Id: DeleteUploadsAfterOneDay
             Status: Enabled
             ExpirationInDays: 1
+          - Id: DeleteFitPhotosAfterOneDay
+            Status: Enabled
+            Prefix: fit-photos/
+            ExpirationInDays: 1
 
   # ============================================================================
   # 4. HTTP API Gateway with Cognito JWT Authorizer
@@ -282,7 +286,7 @@ Resources:
             Path: /verify-id
             Method: POST
             Auth:
-              Authorizer: NONE
+              Authorizer: CognitoAuthorizer
 
   MatchFunction:
     Type: AWS::Serverless::Function
@@ -375,6 +379,10 @@ Resources:
                 - dynamodb:UpdateItem
                 - dynamodb:DeleteItem
               Resource: !GetAtt ActivePoolsTable.Arn
+            - Effect: Allow
+              Action:
+                - s3:DeleteObject
+              Resource: !Sub "${UploadsBucket.Arn}/fit-photos/*"
       Events:
         LeaveRoom:
           Type: HttpApi
@@ -400,6 +408,10 @@ Resources:
               Action:
                 - dynamodb:UpdateItem
               Resource: !GetAtt UsersTable.Arn
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "${UploadsBucket.Arn}/fit-photos/*"
       Events:
         GetPool:
           Type: HttpApi
@@ -438,7 +450,7 @@ Resources:
     Properties:
       CodeUri: handlers/
       Handler: auth_id_upload_url.handler
-      Description: Generate unauthenticated S3 presigned PUT URLs for College ID verification uploads.
+      Description: Generate authenticated S3 presigned PUT URLs for College ID verification uploads.
       Environment:
         Variables:
           UPLOADS_BUCKET: !Ref UploadsBucket
@@ -456,20 +468,29 @@ Resources:
             Path: /auth/id-upload-url
             Method: POST
             Auth:
-              Authorizer: NONE
+              Authorizer: CognitoAuthorizer
 
   UploadUrlFunction:
     Type: AWS::Serverless::Function
     Properties:
       CodeUri: handlers/
       Handler: upload_url.handler
-      Description: Generate S3 presigned PUT URLs for College ID cards and ride screenshots.
+      Description: Generate S3 presigned PUT URLs for College ID cards, ride screenshots, and fit photos.
       Policies:
         - Statement:
             - Effect: Allow
               Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt ActivePoolsTable.Arn
+            - Effect: Allow
+              Action:
                 - s3:PutObject
               Resource: !Sub "${UploadsBucket.Arn}/*"
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "${UploadsBucket.Arn}/fit-photos/*"
       Events:
         UploadUrl:
           Type: HttpApi
@@ -546,7 +567,7 @@ Resources:
     Properties:
       CodeUri: handlers/
       Handler: verify_meetup.handler
-      Description: Validate 4-digit meetup code at gate and transition to MEETUP_VERIFIED.
+      Description: Validate 4-digit meetup code per rider and transition to MEETUP_VERIFIED.
       Policies:
         - Statement:
             - Effect: Allow
@@ -554,6 +575,10 @@ Resources:
                 - dynamodb:GetItem
                 - dynamodb:UpdateItem
               Resource: !GetAtt ActivePoolsTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsersTable.Arn
       Events:
         VerifyMeetup:
           Type: HttpApi
@@ -580,12 +605,45 @@ Resources:
                 - dynamodb:GetItem
                 - dynamodb:UpdateItem
               Resource: !GetAtt ActivePoolsTable.Arn
+            - Effect: Allow
+              Action:
+                - s3:DeleteObject
+              Resource: !Sub "${UploadsBucket.Arn}/fit-photos/*"
       Events:
         Settle:
           Type: HttpApi
           Properties:
             ApiId: !Ref GatePoolApi
             Path: /settle
+            Method: POST
+
+  NoShowFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: handlers/
+      Handler: no_show.handler
+      Description: Remove an unverified rider as a no-show, exclude them, and verify remaining riders.
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt ActivePoolsTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsersTable.Arn
+            - Effect: Allow
+              Action:
+                - s3:DeleteObject
+              Resource: !Sub "${UploadsBucket.Arn}/fit-photos/*"
+      Events:
+        NoShow:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GatePoolApi
+            Path: /no-show
             Method: POST
 
   StrikeFunction:

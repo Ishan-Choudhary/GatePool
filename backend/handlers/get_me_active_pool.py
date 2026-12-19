@@ -104,6 +104,8 @@ def _ensure_user_record(user_id: str, email: str) -> dict[str, Any]:
         "upi_id": "",
         "strikes": 0,
         "banned": False,
+        "consecutive_no_shows": 0,
+        "cooldown_until": 0,
         "active_pool_id": None,
         "created_at": now_ms,
     }

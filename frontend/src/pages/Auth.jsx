@@ -2,6 +2,20 @@ import React, { useState } from 'react';
 import { apiCall } from '../api';
 import { signUpUser, confirmSignUp, resendCode, loginUser } from '../cognito';
 
+const INSTITUTIONAL_SUFFIXES = ['.edu.in', '.ac.in'];
+const INSTITUTIONAL_DOMAINS = ['nmims.edu.in', 'svkm.ac.in', 'nmims.in'];
+
+function isInstitutionalEmail(email) {
+  const normalized = (email || '').trim().toLowerCase();
+  if (normalized.split('@').length !== 2) return false;
+  const [localPart, domain] = normalized.split('@');
+  if (!localPart || !domain) return false;
+  if (INSTITUTIONAL_DOMAINS.includes(domain)) return true;
+  return INSTITUTIONAL_SUFFIXES.some(
+    (suffix) => domain.endsWith(suffix) && domain.length > suffix.length
+  );
+}
+
 export default function Auth({ onAuthenticated }) {
   const [tab, setTab] = useState('email');
   const [mode, setMode] = useState('signup');
@@ -29,8 +43,9 @@ export default function Auth({ onAuthenticated }) {
     });
   };
 
-  const completeLogin = async (saveProfile = false) => {
-    const token = await loginUser(email.trim(), password);
+  const completeLogin = async (requestedEmail, saveProfile = false) => {
+    const normalizedEmail = (requestedEmail || '').trim().toLowerCase();
+    const token = await loginUser(normalizedEmail, password);
     if (saveProfile) {
       try {
         await saveOnboarding();
@@ -39,7 +54,29 @@ export default function Auth({ onAuthenticated }) {
         throw err;
       }
     }
-    onAuthenticated(token);
+
+    let profileUser = null;
+    try {
+      const profile = await apiCall('/me/active-pool');
+      profileUser = profile.user || null;
+    } catch (err) {
+      localStorage.removeItem('gatepool_token');
+      throw err;
+    }
+
+    const verified = profileUser?.verified === true || profileUser?.is_verified === true;
+    if (isInstitutionalEmail(normalizedEmail) || verified) {
+      onAuthenticated(token);
+      return;
+    }
+
+    setEmail(normalizedEmail);
+    setOtpSent(false);
+    setOtp('');
+    setTab('ocr');
+    setNotice(
+      `Signed in as ${normalizedEmail}. Upload your MPSTME / NMIMS student ID to unlock pooling.`
+    );
   };
 
   const handleEmailAuth = async (e) => {
@@ -48,12 +85,6 @@ export default function Auth({ onAuthenticated }) {
     setNotice('');
 
     const normalizedEmail = email.trim().toLowerCase();
-    if (!normalizedEmail.endsWith('.edu.in') && !normalizedEmail.endsWith('.ac.in') && !normalizedEmail.endsWith('@nmims.in') && !normalizedEmail.includes('nmims') && !normalizedEmail.includes('svkm')) {
-      setError('Please use a valid institutional email (.edu.in, .ac.in, @nmims.in, @nmims.edu.in, @svkm.ac.in)');
-      setTab('ocr');
-      return;
-    }
-
     setLoading(true);
     try {
       if (mode === 'signup') {
@@ -63,7 +94,7 @@ export default function Auth({ onAuthenticated }) {
         setNotice('Account created. Enter the 6-digit OTP sent to your email.');
       } else {
         setEmail(normalizedEmail);
-        await completeLogin(false);
+        await completeLogin(normalizedEmail, false);
       }
     } catch (err) {
       setError(err.message || (mode === 'signup' ? 'Sign up failed' : 'Login failed'));
@@ -85,7 +116,7 @@ export default function Auth({ onAuthenticated }) {
     setLoading(true);
     try {
       await confirmSignUp(email.trim(), otp.trim());
-      await completeLogin(true);
+      await completeLogin(email.trim(), true);
     } catch (err) {
       setError(err.message || 'OTP verification failed');
     } finally {
@@ -125,10 +156,18 @@ export default function Auth({ onAuthenticated }) {
       return;
     }
 
+    const token = localStorage.getItem('gatepool_token');
+    if (!token) {
+      setError('Please sign in first to verify your College ID.');
+      return;
+    }
+
     setLoading(true);
     try {
+      const authHeaders = { Authorization: `Bearer ${token}` };
       const upload = await apiCall('/auth/id-upload-url', {
         method: 'POST',
+        headers: authHeaders,
         body: JSON.stringify({
           purpose: 'id_card',
           content_type: file.type,
@@ -145,8 +184,9 @@ export default function Auth({ onAuthenticated }) {
         throw new Error(`S3 upload failed (${putRes.status})`);
       }
 
-      await apiCall('/verify-id', {
+      const verifyRes = await apiCall('/verify-id', {
         method: 'POST',
+        headers: authHeaders,
         body: JSON.stringify({
           s3_key: upload.s3_key,
           gender,
@@ -154,11 +194,10 @@ export default function Auth({ onAuthenticated }) {
           upi_id: upiId.trim()
         })
       });
-
-      const token = localStorage.getItem('gatepool_token');
-      if (!token) {
-        throw new Error('Please sign in first to verify your College ID');
+      if (verifyRes?.verified !== true) {
+        throw new Error(verifyRes?.error || 'OCR verification failed');
       }
+
       onAuthenticated(token);
     } catch (err) {
       setError(err.message || 'OCR verification failed');

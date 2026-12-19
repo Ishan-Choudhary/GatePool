@@ -266,6 +266,7 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     now_sec = int(time.time())
     new_status = current_status if is_priority_seed else "CAPTAIN_CLAIMED"
     timeout_at = None if is_priority_seed else (now_ms + CAPTAIN_TIMEOUT_MS)
+    new_expires_at = pool.get("expires_at") if is_priority_seed else timeout_at
 
     try:
         resp = _pools_table.update_item(
@@ -280,9 +281,13 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 "surge_required = :surge_required, "
                 "surge_confirmed = :surge_confirmed, "
                 "surge_confirm_votes = :empty_votes, "
+                "no_show_votes = :empty_votes, "
+                "keep_waiting_votes = :empty_votes, "
                 "captain_claimed_at = :claimed_at, "
                 "captain_timeout_at = :timeout_at, "
-                "#ttl = :new_ttl"
+                "expires_at = :expires_at, "
+                "#ttl = :new_ttl "
+                "REMOVE verified_riders"
             ),
             ConditionExpression="attribute_exists(pool_id) AND #status = :expected_status",
             ExpressionAttributeNames={
@@ -301,6 +306,7 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 ":empty_votes": [],
                 ":claimed_at": now_ms,
                 ":timeout_at": timeout_at,
+                ":expires_at": new_expires_at,
                 ":new_ttl": now_sec + POOL_TTL_SECONDS,
                 ":expected_status": current_status,
             },

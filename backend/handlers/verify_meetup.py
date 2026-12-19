@@ -10,10 +10,12 @@ from typing import Any
 import boto3
 from botocore.exceptions import ClientError
 
+USERS_TABLE = os.environ["USERS_TABLE"]
 POOLS_TABLE = os.environ["POOLS_TABLE"]
 POOL_TTL_SECONDS = 3600
 
 _dynamodb = boto3.resource("dynamodb")
+_users_table = _dynamodb.Table(USERS_TABLE)
 _pools_table = _dynamodb.Table(POOLS_TABLE)
 
 
@@ -47,6 +49,43 @@ def _parse_body(event: dict[str, Any]) -> dict[str, Any]:
     if event.get("isBase64Encoded"):
         raw_body = base64.b64decode(raw_body).decode("utf-8")
     return json.loads(raw_body)
+
+
+def _reset_no_shows(rider_ids: list[str]) -> None:
+    for rider_id in rider_ids:
+        try:
+            _users_table.update_item(
+                Key={"user_id": rider_id},
+                UpdateExpression="SET consecutive_no_shows = :zero",
+                ExpressionAttributeValues={":zero": 0},
+            )
+        except ClientError:
+            continue
+
+
+def _meetup_response(
+    pool: dict[str, Any],
+    rider_ids: list[str],
+    meetup_verified: bool,
+) -> dict[str, Any]:
+    verified_set = set(pool.get("verified_riders") or [])
+    total_riders = len(rider_ids)
+    verified_count = sum(1 for rider_id in rider_ids if rider_id in verified_set)
+    complete = bool(
+        pool.get("status") == "MEETUP_VERIFIED"
+        or (meetup_verified and total_riders > 0 and verified_count >= total_riders)
+    )
+    return _response(
+        200,
+        {
+            "pool": pool,
+            "meetup_verified": complete,
+            "verified_riders": sorted(verified_set),
+            "verified_count": verified_count,
+            "total_riders": total_riders,
+            "status": pool.get("status"),
+        },
+    )
 
 
 def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
@@ -84,7 +123,8 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
 
     current_status = pool.get("status")
     if current_status == "MEETUP_VERIFIED":
-        return _response(200, {"pool": pool, "meetup_verified": True})
+        _reset_no_shows(rider_ids)
+        return _meetup_response(pool, rider_ids, True)
 
     if current_status != "CAPTAIN_CLAIMED":
         return _response(
@@ -101,15 +141,51 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
 
     now_ms = int(time.time() * 1000)
     now_sec = int(time.time())
+    captain_id = str(pool.get("captain_id") or "").strip()
+
+    riders_to_verify = {user_id}
+    if captain_id and captain_id in rider_ids:
+        riders_to_verify.add(captain_id)
 
     try:
         resp = _pools_table.update_item(
+            Key={"pool_id": pool_id},
+            UpdateExpression="ADD verified_riders :riders",
+            ConditionExpression="attribute_exists(pool_id) AND #status = :claimed_status",
+            ExpressionAttributeNames={"#status": "status"},
+            ExpressionAttributeValues={
+                ":riders": riders_to_verify,
+                ":claimed_status": "CAPTAIN_CLAIMED",
+            },
+            ReturnValues="ALL_NEW",
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            refreshed = _pools_table.get_item(Key={"pool_id": pool_id}).get("Item")
+            if refreshed and refreshed.get("status") == "MEETUP_VERIFIED":
+                return _meetup_response(refreshed, rider_ids, True)
+            return _response(409, {"error": "Pool state changed; please refresh"})
+        raise
+
+    updated_pool = resp["Attributes"]
+    verified_set = set(updated_pool.get("verified_riders") or [])
+    total_riders = len(rider_ids)
+    verified_count = sum(1 for rider_id in rider_ids if rider_id in verified_set)
+    all_verified = total_riders > 0 and verified_count >= total_riders
+
+    if not all_verified:
+        return _meetup_response(updated_pool, rider_ids, False)
+
+    try:
+        final_resp = _pools_table.update_item(
             Key={"pool_id": pool_id},
             UpdateExpression=(
                 "SET #status = :verified_status, "
                 "meetup_verified_at = :verified_at, "
                 "meetup_verified_by = :verified_by, "
                 "captain_timeout_at = :null_val, "
+                "no_show_votes = :empty_votes, "
+                "keep_waiting_votes = :empty_votes, "
                 "#ttl = :new_ttl"
             ),
             ConditionExpression="attribute_exists(pool_id) AND #status = :claimed_status",
@@ -122,6 +198,7 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 ":verified_at": now_ms,
                 ":verified_by": user_id,
                 ":null_val": None,
+                ":empty_votes": [],
                 ":new_ttl": now_sec + POOL_TTL_SECONDS,
                 ":claimed_status": "CAPTAIN_CLAIMED",
             },
@@ -131,14 +208,9 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
             refreshed = _pools_table.get_item(Key={"pool_id": pool_id}).get("Item")
             if refreshed and refreshed.get("status") == "MEETUP_VERIFIED":
-                return _response(200, {"pool": refreshed, "meetup_verified": True})
+                return _meetup_response(refreshed, rider_ids, True)
             return _response(409, {"error": "Pool state changed; please refresh"})
         raise
 
-    return _response(
-        200,
-        {
-            "pool": resp["Attributes"],
-            "meetup_verified": True,
-        },
-    )
+    _reset_no_shows(rider_ids)
+    return _meetup_response(final_resp["Attributes"], rider_ids, True)

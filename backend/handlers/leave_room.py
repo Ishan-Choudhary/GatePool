@@ -10,6 +10,8 @@ from typing import Any
 import boto3
 from botocore.exceptions import ClientError
 
+import fit_photos
+
 USERS_TABLE = os.environ["USERS_TABLE"]
 POOLS_TABLE = os.environ["POOLS_TABLE"]
 FIVE_MINUTES_MS = 5 * 60 * 1000
@@ -97,7 +99,28 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             return _response(200, {"left": True, "pool_id": pool_id, "strikes_added": 0})
 
         current_status = pool.get("status")
-        if current_status not in LEAVABLE_STATUSES:
+        now_sec = int(time.time())
+        now_ms = int(time.time() * 1000)
+
+        is_captain_claimed_leave = current_status == "CAPTAIN_CLAIMED"
+        if is_captain_claimed_leave:
+            meetup_deadline = (
+                pool.get("meetup_deadline")
+                or pool.get("expires_at")
+                or pool.get("captain_timeout_at")
+            )
+            try:
+                meetup_deadline_ms = (
+                    int(meetup_deadline) if meetup_deadline is not None else None
+                )
+            except (TypeError, ValueError):
+                meetup_deadline_ms = None
+            if meetup_deadline_ms is None or now_ms < meetup_deadline_ms:
+                return _response(
+                    409,
+                    {"error": "Cannot leave room after Captain has claimed a ride."},
+                )
+        elif current_status not in LEAVABLE_STATUSES:
             return _response(
                 409,
                 {"error": "Cannot leave room after Captain has claimed a ride."},
@@ -112,15 +135,18 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         if user_id not in excluded_users:
             excluded_users.append(user_id)
 
-        depart_two_votes = [v for v in (pool.get("depart_two_votes") or []) if v != user_id]
-        keep_waiting_votes = [v for v in (pool.get("keep_waiting_votes") or []) if v != user_id]
-
-        now_sec = int(time.time())
-        now_ms = int(time.time() * 1000)
+        depart_two_votes = (
+            []
+            if is_captain_claimed_leave
+            else [v for v in (pool.get("depart_two_votes") or []) if v != user_id]
+        )
+        keep_waiting_votes: list[str] = []
+        no_show_votes: list[dict[str, str]] = []
+        surge_confirm_votes: list[str] = []
 
         captain_id = pool.get("captain_id")
         priority = int(pool.get("priority", 0))
-        if captain_id == user_id:
+        if is_captain_claimed_leave or captain_id == user_id:
             captain_id = None
             priority = 0
 
@@ -144,23 +170,72 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             new_target_size = 3
             new_ttl = now_sec + POOL_TTL_SECONDS
 
+        set_parts = [
+            "riders = :riders",
+            "rider_ids = :rider_ids",
+            "excluded_users = :excluded",
+            "depart_two_votes = :depart_votes",
+            "keep_waiting_votes = :keep_votes",
+            "no_show_votes = :no_show_votes",
+            "surge_confirm_votes = :surge_votes",
+            "#status = :new_status",
+            "target_size = :target_size",
+            "expires_at = :expires_at",
+            "meetup_code = :meetup_code",
+            "captain_id = :captain_id",
+            "priority = :priority",
+            "#ttl = :new_ttl",
+        ]
+        expr_values = {
+            ":riders": remaining_riders,
+            ":rider_ids": remaining_ids,
+            ":excluded": excluded_users,
+            ":depart_votes": depart_two_votes,
+            ":keep_votes": keep_waiting_votes,
+            ":no_show_votes": no_show_votes,
+            ":surge_votes": surge_confirm_votes,
+            ":new_status": new_status,
+            ":target_size": new_target_size,
+            ":expires_at": new_expires_at,
+            ":meetup_code": new_meetup_code,
+            ":captain_id": captain_id,
+            ":priority": priority,
+            ":new_ttl": new_ttl,
+            ":expected_status": current_status,
+            ":expected_count": len(rider_ids),
+        }
+        if is_captain_claimed_leave:
+            set_parts.extend(
+                [
+                    "captain_timeout_at = :null_val",
+                    "captain_claimed_at = :null_val",
+                    "locked_fare = :null_val",
+                    "per_rider_fare = :null_val",
+                    "vehicle_no = :null_val",
+                    "screenshot_s3_key = :null_val",
+                    "surge_required = :false_val",
+                    "surge_confirmed = :false_val",
+                    "meetup_verified_at = :null_val",
+                    "meetup_verified_by = :null_val",
+                ]
+            )
+            expr_values.update(
+                {
+                    ":null_val": None,
+                    ":false_val": False,
+                }
+            )
+
+        update_expression = (
+            "SET "
+            + ", ".join(set_parts)
+            + " REMOVE verified_riders, meetup_deadline"
+        )
+
         try:
             resp = _pools_table.update_item(
                 Key={"pool_id": pool_id},
-                UpdateExpression=(
-                    "SET riders = :riders, "
-                    "rider_ids = :rider_ids, "
-                    "excluded_users = :excluded, "
-                    "depart_two_votes = :depart_votes, "
-                    "keep_waiting_votes = :keep_votes, "
-                    "#status = :new_status, "
-                    "target_size = :target_size, "
-                    "expires_at = :expires_at, "
-                    "meetup_code = :meetup_code, "
-                    "captain_id = :captain_id, "
-                    "priority = :priority, "
-                    "#ttl = :new_ttl"
-                ),
+                UpdateExpression=update_expression,
                 ConditionExpression=(
                     "attribute_exists(pool_id) AND #status = :expected_status "
                     "AND size(riders) = :expected_count"
@@ -169,22 +244,7 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                     "#status": "status",
                     "#ttl": "ttl",
                 },
-                ExpressionAttributeValues={
-                    ":riders": remaining_riders,
-                    ":rider_ids": remaining_ids,
-                    ":excluded": excluded_users,
-                    ":depart_votes": depart_two_votes,
-                    ":keep_votes": keep_waiting_votes,
-                    ":new_status": new_status,
-                    ":target_size": new_target_size,
-                    ":expires_at": new_expires_at,
-                    ":meetup_code": new_meetup_code,
-                    ":captain_id": captain_id,
-                    ":priority": priority,
-                    ":new_ttl": new_ttl,
-                    ":expected_status": current_status,
-                    ":expected_count": len(rider_ids),
-                },
+                ExpressionAttributeValues=expr_values,
                 ReturnValues="ALL_NEW",
             )
             _users_table.update_item(
@@ -192,6 +252,10 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 UpdateExpression="SET active_pool_id = :null_val",
                 ExpressionAttributeValues={":null_val": None},
             )
+            if remaining_count == 0:
+                fit_photos.delete_pool_photos(pool_id, rider_ids)
+            else:
+                fit_photos.delete_rider_photo(pool_id, user_id)
             return _response(
                 200,
                 {
