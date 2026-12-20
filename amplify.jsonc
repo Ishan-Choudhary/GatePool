@@ -1,0 +1,7 @@
+{
+  "routes": {
+    "/auth": { "to": "/index.html" },
+    "/dispatch": { "to": "/index.html" },
+    "/room/:poolId": { "to": "/index.html" }
+  }
+}
