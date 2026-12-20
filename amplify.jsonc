@@ -1,0 +1,13 @@
+{
+  "name": "gatepool",
+  "deploy": {
+    "install": "cd frontend && npm ci",
+    "build": "cd frontend && npm run build",
+    "output_directory": "frontend/dist"
+  },
+  "routes": {
+    "/auth": { "to": "/index.html" },
+    "/dispatch": { "to": "/index.html" },
+    "/room/:poolId": { "to": "/index.html" }
+  }
+}
