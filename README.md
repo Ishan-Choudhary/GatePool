@@ -2,7 +2,7 @@
 
 **3-rider campus-to-metro micro-pooling PWA for the 6:00 PM MPSTME Main Gate exit surge.**
 
-- **[Live app](https://gatepool.amplify.app/)`**
+- **[Live app](https://gatepool.amplify.app/)**
 - **[Demo video](https://www.youtube.com/watch?v=RwzYb4HEuzc)**
 
 ## Problem
