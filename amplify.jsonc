@@ -1,9 +1,9 @@
 {
   "name": "gatepool",
   "deploy": {
-    "install": "cd frontend && npm ci",
-    "build": "cd frontend && npm run build",
-    "output_directory": "frontend/dist"
+    "install": "npm ci",
+    "build": "npm run build",
+    "output_directory": "dist"
   },
   "routes": {
     "/auth": { "to": "/index.html" },
